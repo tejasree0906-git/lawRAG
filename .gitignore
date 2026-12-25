@@ -27,3 +27,14 @@ mlflow.db
 
 # Vector database
 chroma_db/
+
+# Local source documents and generated datasets
+data/raw/
+data/processed/
+
+# Practice exercises
+data/practice_pages.jsonl
+scripts/practice_pages.py
+
+# Embedding model cache
+model_cache/
