@@ -38,8 +38,11 @@ EXAMPLES = {
 
 def build_id():
     """Use a local fingerprint until a packaged release supplies an ID."""
+    commit = os.environ.get("LAWRAG_RELEASE_SHA", "").strip().lower()
+    if len(commit) == 40 and all(ch in "0123456789abcdef" for ch in commit):
+        return "git-" + commit[:12]
     digest = hashlib.sha256()
-    for path in (Path(__file__), Path(__file__).parent / "art/eclipse.png",
+    for path in (Path(__file__), SRC / "grounding.py", SRC / "qualifications.py",
                  SRC / "generate.py", SRC / "search.py",
                  ROOT / "requirements.txt", ROOT / "data/processed/index_report.json"):
         if path.is_file():
@@ -85,7 +88,7 @@ def log_request(result, duration, model, path):
         "status": result["status"], "reason": result["reason"],
         "latency_ms": round(duration * 1000, 1),
         "score": round(score, 5) if isinstance(score, (float, int)) and math.isfinite(score) else None,
-        "k": 5, "retrieval": "R02", "threshold": result.get("threshold"),
+        "k": 5, "retrieval": "R02+sections", "threshold": result.get("threshold"),
         "requested_model": model, "response_model": result.get("model"),
         "attempts": result["attempts"],
         "tokens": result.get("tokens"),
@@ -189,53 +192,62 @@ def self_test():
         print("Weak match and log checks passed | 0 calls | 3 private test rows")
 
 
-# 4. Prepare each cited answer and its evidence for the reader.
-from base64 import b64encode
-
-
-
+# 4. Show answers, verified passages and PDF pages.
 def pdf_url(act, page=1):
     return f"https://indiacode.gov.in/server/api/core/bitstreams/{ACTS[act]}/content#page={int(page)}"
 
 
-def appearance():
-    """Only the artwork is shared across users."""
-    image = Path(__file__).parent / "art" / "eclipse.png"
-    return "data:image/png;base64," + b64encode(image.read_bytes()).decode("ascii")
-
-
 def present(question, result, ticket):
-    """Use metadata from our local index for each citation and PDF link."""
-    rows = {row["chunk_id"]: row for row in result["passages"]}
-    cards = []
-    if result["status"] == "answered":
-        points = result["citations"]
-    elif result["status"] == "service_error":
-        points = [{"chunk_id": key, "tag": f"[S{i}]"} for i, key in enumerate(rows, 1)]
+    """Keep identical claims together and number each verified passage only once."""
+    status = result["status"]
+    rows = {row["chunk_id"]: row for row in result.get("passages", [])}
+    cards, numbers, claims = [], {}, {}
+    if status == "service_error":
+        points = [{"chunk_id": key} for key in rows]
     else:
-        points = []
+        points = result.get("citations", []) if status == "answered" else []
+
     for point in points:
-        row = rows[point["chunk_id"]]
-        act, page = row["act"], int(row["start_page"])
+        row = rows.get(point["chunk_id"])
+        if not row or row["act"] not in ACTS:
+            status = "invalid_source"
+            break
         text = " ".join(row["text"].split())
         quote = " ".join(point.get("quote", "").split())
-        cards.append({
-            "tag": point["tag"], "claim": point.get("claim", ""),
-            "act": act, "page": page, "section": ", ".join(row["sections"]),
-            "text": text, "quote": quote if quote in text else "",
-            "url": pdf_url(act, page) if act in ACTS else "",
-        })
+        claim = point.get("claim", "").strip()
+        if status == "answered" and (not claim or not quote or quote not in text):
+            status = "invalid_source"
+            break
+        key = (row["chunk_id"], quote)
+        if key not in numbers:
+            start = int(row["start_page"])
+            end = int(row.get("end_page", start))
+            numbers[key] = len(cards) + 1
+            cards.append({
+                "act": row["act"], "section": ", ".join(row["sections"]),
+                "page": str(start) if start == end else f"{start}–{end}",
+                "url": pdf_url(row["act"], start), "quote": quote or text,
+            })
+        if claim:
+            links = claims.setdefault(claim, [])
+            if numbers[key] not in links:
+                links.append(numbers[key])
+
+    if status == "answered" and not claims:
+        status = "invalid_source"
+    if status == "invalid_source":
+        cards, claims = [], {}
     return {
-        "id": ticket, "question": question, "status": result["status"],
-        "reason": result["reason"], "cards": cards, "calls": result["attempts"],
-        "time": f"{result['elapsed']:.1f} s", "logged": result["logged"],
+        "id": ticket, "question": question, "status": status,
+        "claims": [{"text": line, "links": links} for line, links in claims.items()],
+        "cards": cards, "follow": result.get("follow_up") if status == "answered" else None,
+        "reason": result.get("reason"), "logged": result.get("logged", True),
     }
 
 
-def screen_data(art, last=None):
-    library = [{"name": act, "url": pdf_url(act), "short": code, "count": count}
-               for act, code, count in zip(ACTS, ("IT", "RTI", "CP"), (109, 31, 107), strict=True)]
-    return {"art": art, "books": library, "examples": EXAMPLES, "build": BUILD, "last": last}
+def screen_data(last=None):
+    books = [{"name": act, "url": pdf_url(act)} for act in ACTS]
+    return {"books": books, "examples": list(EXAMPLES.values()), "last": last, "build": BUILD}
 
 
 def submit(state, answer=ask):
@@ -257,450 +269,284 @@ def submit(state, answer=ask):
 
 def main():
     import streamlit as st
-
-    st.set_page_config(page_title="LawRAG | Eclipse", page_icon="⚖️",
-                       layout="wide", initial_sidebar_state="collapsed")
+    st.set_page_config(page_title="LawRAG | Ask a question", layout="wide",
+                       initial_sidebar_state="collapsed")
     st.html("""<style>
-       [data-testid="stMainBlockContainer"] {padding:0;max-width:none}
-       [data-testid="stHeader"] {background:transparent;height:2.4rem}
-       [data-testid="stAppViewContainer"] {background:#050916}
-       [data-testid="stMainBlockContainer"] [data-testid="stVerticalBlock"] {gap:0}
+      [data-testid="stAppViewContainer"],[data-testid="stApp"] {background:white}
+      [data-testid="stHeader"] {display:none}
+      [data-testid="stMainBlockContainer"] {padding:0 0 16px;max-width:none}
+      [data-testid="stMainBlockContainer"] [data-testid="stVerticalBlock"] {gap:0}
     </style>""")
-    reader = st.components.v2.component("lawrag_reader", html=HTML, css=CSS, js=JS)
-    get_art = st.cache_resource(show_spinner=False)(appearance)
-    reader(key="reader", data=screen_data(get_art(), st.session_state.get("last")),
+    reader = st.components.v2.component("lawrag_white", html=HTML, css=CSS, js=JS)
+    reader(key="reader", data=screen_data(st.session_state.get("last")),
            on_request_change=lambda: submit(st.session_state))
 
 
-# 5. The reader, stored here so the project needs just one Python file.
 HTML = r"""
-<div id="lr" class="lr">
- <main>
+<div id="lr" lang="en">
   <header>
-   <div class="brand lr"><div class="logo"><svg viewBox="0 0 52 50" aria-hidden="true">
-    <path d="M26 5V41M13 44H39M19 40H33"/>
-    <g class="beam"><path d="M6 14Q18 13 26 9Q34 13 46 14"/>
-     <g class="pan a"><path d="M8 14L1 30H15L8 14M1 30Q8 41 15 30"/></g>
-     <g class="pan b"><path d="M44 14L37 30H51L44 14M37 30Q44 41 51 30"/></g>
-    </g><circle cx="26" cy="8" r="3"/>
-   </svg>LawRAG</div><span class="edition">Indian law library</span></div>
-   <button id="help" aria-controls="guide" aria-expanded="false">How it works
-    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 8l5 5 5-5"/></svg>
-   </button>
+    <div class="brand">
+      <svg width="30" height="30" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round" aria-hidden="true">
+        <path d="M16 9C12 6 7 5 2 6v19c5-1 10 0 14 3 4-3 9-4 14-3V6c-5-1-10 0-14 3Zm0 0v19"/>
+        <path d="M6 12q3 0 6 1.5M6 17q3 0 6 1.5M20 13.5q3-1.5 6-1.5M20 18.5q3-1.5 6-1.5"/>
+      </svg>LawRAG
+    </div>
+    <nav aria-label="Support">
+      <button id="how" aria-expanded="false" aria-controls="guide">How it works</button>
+      <button id="help" aria-expanded="false" aria-controls="guide">Help</button>
+    </nav>
   </header>
-  <section id="guide" aria-label="How LawRAG works" hidden>
-    <p><strong>Ask in English.</strong> Type a question or pick an example below. You can edit it before you press Ask LawRAG.</p>
-    <p><strong>Check the source.</strong> Select a section under the answer to see the exact words of the law. Open the PDF for more context.</p>
-    <p><strong>Know the limits.</strong> LawRAG searches only the three Acts listed below. If it can’t find enough support, it will say so.</p>
-  </section>
-  <section class="lr hero eclipse">
-   <div class="intro">
-    <h1 class="title"><span>Ask the law.</span><br> <em>See the proof.</em></h1>
-    <div class="subtitle">Get an answer in plain English and read the exact passage it comes from.</div></div>
-   <div class="illustration" aria-hidden="true"><img class="art" alt=""></div>
-   <div class="light"></div><canvas aria-hidden="true"></canvas>
-  </section>
-  <section class="desk" aria-label="Ask a question">
-    <form id="ask"><div class="askline"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.7"/><path d="M15 15l6 6"/></svg>
-      <textarea id="q" aria-label="Your question about Indian law" aria-describedby="privacy" rows="1" maxlength="500" placeholder="Type your question in English…"></textarea>
-      <button id="clear" aria-label="Clear question" type="button" hidden>×</button></div>
-      <button class="primary">Ask LawRAG</button></form>
-    <div class="ideas"><small>Try an example</small></div>
-    <div id="notice" role="status"></div>
-    <div class="terms" id="privacy">
-     <strong>Leave out personal details like names and phone numbers.</strong>
-     <span>If we find a close match, we send your question and up to five passages from the law to Groq, an external AI service that drafts the answer.</span>
-    </div>
-  </section>
-  <section id="pending" hidden role="status"><div class="scan"></div>Checking the Acts… <span> The first question may take a moment.</span></section>
-  <section id="result" hidden aria-live="polite" tabindex="-1">
-    <div class="line"><div class="eyebrow" id="state"></div><button id="reset">＋ New question</button></div>
-    <div class="spread">
-     <article><h2></h2><div id="claims"></div><div class="actions"><button id="copy">Copy with sources</button><button id="pin">☆ Save in tab</button></div><small id="meta"></small></article>
-     <aside tabindex="-1"><div class="line"><div class="eyebrow">Source passage</div><button id="expand" aria-expanded="false">Expand source</button></div>
-      <div class="tabs"></div><h3></h3><div class="where"></div>
-      <div class="paper"></div><div class="line"><button id="context">Show full passage</button><a id="pdf" target="_blank" rel="noopener noreferrer">Open PDF ↗</a></div>
-     </aside>
-    </div>
-  </section>
-  <section class="saved" hidden><div class="line"><div class="eyebrow">Saved in this tab</div><button id="forget">Clear saved</button></div><div id="saveditems"></div></section>
-  <section class="library" aria-label="Source library"><div class="line"><div class="eyebrow">Source library</div><small>3 Indian Acts · 111 pages</small></div>
-   <div id="books" class="shelf"></div><div id="shelf" hidden><strong></strong><span></span><a target="_blank" rel="noopener noreferrer">Read official PDF ↗</a></div>
-  </section>
-  <footer><small>For general information only. This is not legal advice.</small>
-   <small id="build"></small>
-   <button id="motion" role="switch" aria-checked="true" aria-label="Animations">Animations <span class="switch" aria-hidden="true"></span><span class="setting" aria-hidden="true">On</span></button>
-  </footer>
- </main>
+  <aside id="guide" hidden></aside>
+  <main>
+    <section id="home">
+      <h1>What would you like to know?</h1>
+      <p class="scope">Ask a question about any of these three Acts. LawRAG searches only these PDFs.</p>
+      <div id="books" aria-label="Available legal documents"></div>
+      <form id="ask">
+        <div class="line"><label for="q">Your question</label><span id="count">0 / 500</span></div>
+        <textarea id="q" rows="3" maxlength="500" aria-describedby="privacy notice" placeholder="Type your question in English…"></textarea>
+        <div id="notice" role="alert"></div>
+        <p id="privacy">Leave out personal details. We may send your question and matching passages to Groq, the AI service that drafts the answer.</p>
+        <button class="primary" id="send" type="submit">Ask Question <span aria-hidden="true">→</span></button>
+      </form>
+      <section class="examples"><h2>Try an example</h2><div id="ideas"></div></section>
+    </section>
+    <p id="waiting" role="status" tabindex="-1" hidden>Checking the three Acts…<small>The first search may take a moment.</small></p>
+    <section id="reading" hidden>
+      <button id="back"><span aria-hidden="true">←</span> Back</button>
+      <div class="label">Your question</div>
+      <h1 id="question" tabindex="-1"></h1>
+      <section id="answer" aria-labelledby="heading">
+        <h2 id="heading">Answer</h2>
+        <div id="claims"></div>
+        <button id="retry" class="outline" hidden>Try Again</button>
+      </section>
+      <section id="sources"><h2 id="sourceTitle">Sources</h2><div id="cards"></div></section>
+      <button class="primary" id="another"><span aria-hidden="true">+</span> Ask Another Question</button>
+    </section>
+  </main>
+  <footer>LawRAG explains what these documents say. It can’t tell you what to do in your own case.</footer>
 </div>
-
 """
 
 CSS = r"""
-#lr{--paper:#060a19;--ink:#f2f5ff;--muted:#b2bfd5;--violet:#88e4fa;--edge:#303b58;--panel:#0e172c;--field:#141e36;--action:#9be7fd;--onaction:#081124;--wash:#17233e;--mark:#84deef;--marked:#0b1938;--glow:#11193e}
-.lr {font:16px/1.5 "Segoe UI",system-ui,sans-serif;color:var(--ink);overflow-wrap:anywhere}
-.lr * {box-sizing:border-box}
-.lr .eyebrow {font:700 11px/1.4 "Segoe UI",sans-serif;letter-spacing:.17em;text-transform:uppercase;color:var(--violet)}
-.lr a {color:var(--violet);text-decoration:none}
-.lr a:hover {text-decoration:underline}
-.lr :is(summary,a):focus-visible {
- outline:3px solid var(--violet);outline-offset:4px}
-.lr.brand {display:flex;align-items:center;gap:21px}
-.lr .logo {font:bold 30px/1 Georgia,serif;letter-spacing:-1.3px;display:flex;align-items:center;gap:11px}
-
-.lr .edition {font-size:13px;color:var(--muted);padding-left:18px;border-left:1px solid var(--edge)}
-.lr.hero{position:relative;isolation:isolate;display:grid;grid-template-columns:47% 53%;overflow:hidden;
- background:#020618;border:1px solid var(--edge);border-radius:18px}
-.intro{align-self:center;z-index:1;padding:36px 0 36px clamp(26px,4.5vw,58px)}
-.title{font:660 clamp(43px,5vw,64px)/1.06 "Segoe UI",sans-serif;letter-spacing:-.055em;margin:0 0 16px;color:var(--ink)}
-.title em{font-style:normal;background:linear-gradient(105deg,#83f2fa,#beb2ff);color:transparent;background-clip:text}
-.subtitle{max-width:360px;font-size:clamp(15px,1.4vw,18px);line-height:1.5;color:#d2dcef}
-.illustration{position:relative;min-height:clamp(242px,26vw,320px);overflow:hidden;mask-image:linear-gradient(90deg,transparent,#000 30%)}
-.art{position:absolute;right:0;top:0;width:100%;height:100%;object-fit:cover;object-position:right center}
-.lr .shelf {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:12px}
-.lr .book {display:flex;align-items:center;gap:12px;padding:15px 13px;border:1px solid var(--edge);border-radius:14px;
- background:var(--panel);color:var(--ink);font-size:14px;font-weight:600}
-.lr .book b {border-radius:3px 6px 6px 3px;border-left:4px solid #0002;box-shadow:inset 0 -4px #ffffff35;
- display:grid;place-items:center;flex:none;width:40px;height:50px;background:#594c92;color:white;font:16px Georgia}
-.lr .book:nth-child(2) b {background:#286961}
-.lr .book:nth-child(3) b {background:#994f48}
-.lr .book small {display:block;font-size:12px;color:var(--muted);font-weight:400;margin-top:3px}
-
-#lr{background:radial-gradient(ellipse 80% 60% at 12% 0,var(--glow),transparent),var(--paper);min-height:100vh;--r:19px;--x:78%;--y:50%;color-scheme:dark}
-[hidden]{display:none!important}
-main{max-width:1170px;margin:auto;padding:44px 25px 24px}
-header,.line,.ideas,.actions,.tabs,footer,#shelf{display:flex;align-items:center;gap:10px}
-header,.line,footer{justify-content:space-between}
-header{margin:5px 0 18px}
-.lr.brand{flex:1}
-svg{width:24px;fill:none;stroke:var(--violet);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
-.logo svg{width:46px;overflow:visible}
-.beam{transform-origin:26px 10px;transform:rotate(var(--tilt,0deg))}
-.pan{transform:rotate(calc(0deg - var(--tilt,0deg)))}
-.a{transform-origin:8px 14px}.b{transform-origin:44px 14px}
-.beam,.pan{transition:transform .36s cubic-bezier(.25,.9,.38,1.38)}
-small,.terms{color:var(--muted);font-size:13px}
-button,a,textarea{font:inherit;color:inherit}
-button,a{cursor:pointer;border:1px solid transparent;border-radius:24px;padding:7px 13px;background:transparent;font-size:14px;min-height:38px;color:var(--violet);position:relative;text-decoration:none;transition:transform .22s,background-color .25s,border-color .25s,box-shadow .25s}
-button:hover,a:hover{background:var(--wash);transform:translateY(-2px);border-color:var(--edge)}
-button:active,a:active{transform:scale(.95)}
-button:disabled{opacity:.65;cursor:progress}
-button:focus-visible,.askline:focus-within,aside:focus-visible{outline:3px solid var(--violet);outline-offset:3px}
-button[aria-pressed=true],button.active{color:var(--violet);background:var(--wash);border-color:var(--violet)}
-#help,#motion{display:flex;align-items:center;gap:8px;min-height:42px}
-#help{color:var(--ink);border-color:var(--edge);background:var(--panel);font-weight:500}
-#help svg{width:16px;transition:transform .2s}
-#help[aria-expanded=true] svg{transform:rotate(180deg)}
-#help:is(:hover,[aria-expanded=true]){border-color:var(--violet)}
-#guide{background:var(--panel);padding:18px 22px;border-radius:14px;margin-bottom:18px;border:1px solid var(--edge);color:var(--muted);font-size:15px}
-#guide p{margin:0}#guide p+p{margin-top:9px}
-#guide strong{color:var(--ink);font-weight:600}
-#clear{padding:0;flex:none}
-#motion{font-size:13px;color:var(--muted);padding:6px 9px}
-.switch{display:flex;align-items:center;width:32px;height:18px;border-radius:12px;padding:3px;background:#53627b}
-.switch::before{content:"";background:white;width:12px;height:12px;border-radius:50%}
-#motion[aria-checked=true] .switch{background:var(--violet);justify-content:flex-end}
-#motion[aria-checked=true] .switch::before{background:#0d1830}
-.setting{min-width:20px;text-align:left}
-#build{margin-left:auto}
-#lr.paused #help[aria-expanded=true] svg{transform:rotate(180deg)!important}
-.light,canvas{position:absolute;inset:0;pointer-events:none;width:100%;height:100%}
-.light{background:radial-gradient(circle 170px at var(--x) var(--y),color-mix(in srgb,var(--violet) 18%,transparent),transparent);mix-blend-mode:screen}
-.intro{pointer-events:none}
-.lr.eclipse .title em{background-size:170%;animation:flow 6s ease-in-out infinite alternate}
-
-.desk{position:relative;background:var(--panel);border:1px solid var(--edge);width:100%;margin:20px 0 0;padding:20px 22px 16px;box-shadow:0 16px 42px -14px #10173930;border-radius:var(--r)}
-.desk:focus-within{border-color:var(--violet);box-shadow:0 8px 44px -20px color-mix(in srgb,var(--violet) 46%,transparent)}
-form{display:grid;grid-template-columns:1fr 186px;gap:12px}
-.askline{display:flex;border:1px solid var(--edge);background:var(--field);align-items:center;border-radius:min(13px,var(--r));padding:6px 13px;gap:10px;min-height:56px}
-textarea{flex:1;min-width:0;width:100%;padding:7px 0;border:0;outline:none;background:none;resize:none;line-height:1.5;max-height:145px}
-textarea::placeholder{color:var(--muted)}
-#clear{font-size:21px;width:32px;height:32px;min-height:32px;border:none}
-.primary{background:var(--action);color:var(--onaction);border-radius:min(13px,var(--r));font-weight:650;font-size:16px;min-height:52px}
-.primary:hover{background:var(--action);box-shadow:0 4px 28px -9px var(--action)}
-
-.ideas{margin:13px 0 10px;flex-wrap:wrap;gap:8px}
-.ideas button,.actions button,.tabs button{border-color:var(--edge);padding:5px 13px}
-.terms{font-size:13px;line-height:1.55;margin-top:14px}.terms strong{font-weight:500;color:#d6e2f5;display:block}
-#notice:not(:empty){margin:8px 0;color:var(--violet)}
-#pending,#result,.library,.saved{margin-top:28px}
-#pending{background:var(--panel);padding:22px;border-radius:var(--r);position:relative;overflow:hidden}
-.scan{width:40%;height:2px;position:absolute;top:0;left:0;background:linear-gradient(90deg,transparent,var(--violet),transparent);animation:scan 1.65s ease-in-out infinite}
-#pending span{color:var(--muted)}
-#result{scroll-margin:68px;outline:none}
-#result>.line,.library>.line,.saved>.line{margin-bottom:12px}
-.spread{display:grid;gap:16px;grid-template-columns:.88fr 1.12fr;align-items:start}
-article,aside{border:1px solid var(--edge);background:var(--panel);padding:24px;border-radius:var(--r);min-width:0;scroll-margin:65px}
-.single article,.focused aside{grid-column:1/-1}
-.focused article{display:none}
-h2,h3{color:var(--ink);padding:0;margin:0}
-h2{font:normal clamp(23px,2.3vw,30px)/1.25 Georgia,serif;letter-spacing:-.03em}
-h3{font:normal 23px/1.32 Georgia,serif;letter-spacing:-.02em}
-#claims p{font-size:17px;line-height:1.7;margin:16px 0}
-.cite{display:inline-flex;gap:7px;padding:4px 10px;min-height:32px;margin:6px 0 0;border-color:var(--edge);font-weight:600}
-.cite.active{background:var(--wash);border-color:var(--violet)}
-.actions,.tabs{flex-wrap:wrap;margin:16px 0}
-#meta{display:block;border-top:1px solid var(--edge);padding-top:14px;margin-top:18px}
-aside{background:linear-gradient(150deg,var(--panel),var(--field))}
-aside .line{flex-wrap:wrap}
-.where{color:var(--violet);font-weight:600;font-size:14px;margin:6px 0 15px}
-.paper{background:var(--wash);border-left:2px solid var(--violet);padding:18px;font:18px/1.77 Georgia,serif;border-radius:0 10px 10px 0;margin-bottom:14px}
-.focused .paper{font-size:clamp(19px,2vw,24px);max-width:72ch;margin:24px auto}
-.lr mark{background:linear-gradient(90deg,var(--mark) 50%,transparent 50%) 0% 0% / 200% 100%;color:var(--marked);padding:2px 0;box-decoration-break:clone;-webkit-box-decoration-break:clone}
-#books{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;perspective:1300px}
-.book{transform-style:preserve-3d;text-align:left;line-height:1.45;width:100%}
-.lr .book b{transform-origin:left center;transition:transform .45s}
-#lr .book b{background:linear-gradient(120deg,#1b3865,#1a2440);color:#aceaff;border:1px solid #335787}
-.book:is(:hover,[aria-expanded=true]) b{transform:perspective(100px) rotateY(-32deg) translateY(-4px)}
-.book[aria-expanded=true]{border-color:var(--violet)}
-#shelf{padding:15px;background:var(--panel);border-radius:var(--r);margin-top:10px;flex-wrap:wrap}
-#shelf span{font-size:14px;color:var(--muted)}
-#shelf a{margin-left:auto}
-#saveditems button{text-align:left;margin:3px;border-color:var(--edge)}
-footer{margin-top:24px;border-top:1px solid var(--edge);padding-top:14px;flex-wrap:wrap}
-footer small{font-size:12px}
-#lr.reading .hero,#lr.reading .ideas{display:none}
-#lr.reading .desk{margin:0;width:100%}
-#lr.reading .terms{margin-top:10px}
-@keyframes flow{to{background-position:100% 50%}}
-@keyframes scan{0%{transform:translateX(-100%)}100%{transform:translateX(260%)}}
-#lr.paused *,#lr.paused *::before{transition:none!important;animation:none!important;transform:none!important}
-@media(max-width:900px){
- main{padding:42px 18px 20px}.lr .edition{display:none}
- #books{grid-template-columns:1fr}.book{padding:10px 14px}.book b{height:44px;width:36px}
- .desk{padding:16px}.spread{grid-template-columns:1fr}article,aside{padding:20px}
- form{grid-template-columns:1fr 148px}
+#lr{--blue:#134e9e;--ink:#132440;--gray:#50617a;--rule:#d9e1eb;--soft:#f5f8fc;color-scheme:light;background:white;font:16px/1.55 "Segoe UI",Arial,sans-serif;color:var(--ink);max-width:1000px;margin:0 auto;padding:6px 36px 18px;overflow-wrap:anywhere}
+#lr *{box-sizing:border-box}
+#lr [hidden]{display:none!important}
+#lr button,#lr a,#lr textarea{font:inherit}
+#lr button,#lr a{cursor:pointer;color:var(--blue);font-weight:600;background:white;border:0;min-height:44px;padding:0;display:inline-flex;align-items:center;justify-content:center;gap:8px;text-decoration:none}
+#lr button:hover,#lr a:hover{color:#073978;text-decoration:underline}
+#lr :focus-visible{outline:3px solid #216bd2;outline-offset:3px}
+#lr h1:focus,#lr #waiting:focus{outline:none}
+#lr h1,#lr h2,#lr h3,#lr p{margin:0;color:inherit}
+#lr header,#lr .line,#lr .brand,#lr nav,#lr .actions{display:flex;align-items:center;justify-content:space-between}
+#lr header{min-height:74px;border-bottom:1px solid var(--rule)}
+#lr .brand{font-size:24px;font-weight:750;letter-spacing:-.9px;gap:9px}
+#lr svg{flex-shrink:0;color:var(--blue)}
+#lr nav{gap:24px;font-size:15px}
+#lr main,#lr aside,#lr footer{max-width:790px;margin:auto}
+#lr aside{padding:16px 20px;margin:16px auto;background:var(--soft);border-radius:10px;font-size:15px}
+#lr aside p+p{margin-top:8px}
+#lr #home{padding-top:34px}
+#lr h1{font-size:clamp(28px,3.5vw,38px);line-height:1.22;letter-spacing:-1.05px;font-weight:700}
+#lr #home h1,#lr .scope{text-align:center}
+#lr .scope{color:var(--gray);margin:10px auto 22px}
+#lr #books{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+#lr .book{display:flex;align-items:flex-start;flex-direction:column;justify-content:space-between;padding:15px 17px;gap:12px;border:1px solid #b9cbe1;border-radius:10px;text-align:left;line-height:1.35;color:var(--ink)}
+#lr .book:hover{border-color:var(--blue);background:var(--soft);text-decoration:none}
+#lr .book span{color:var(--blue);font-size:14px;text-decoration:underline;text-underline-offset:3px;white-space:nowrap}
+#lr form{margin-top:25px}
+#lr h2,#lr label{font-weight:700;font-size:19px;line-height:1.4;letter-spacing:-.3px}
+#lr #count,#lr #privacy,#lr footer{font-size:14px;color:var(--gray)}
+#lr textarea{display:block;width:100%;min-height:98px;margin:8px 0;padding:14px 16px;resize:vertical;color:var(--ink);background:white;border:1.5px solid #8197b1;border-radius:10px;font-size:17px;line-height:1.48}
+#lr textarea::placeholder{color:#596a80}
+#lr #notice{font-weight:600;color:#982622}
+#lr #notice:not(:empty){margin:5px 0}
+#lr .primary{width:100%;background:#123f82;border-radius:9px;padding:12px 20px;color:white;min-height:52px;font-size:17px;font-weight:650;margin-top:17px}
+#lr .primary span{font-size:23px;line-height:1}
+#lr .primary:hover{background:#0a306b;text-decoration:none}
+#lr .examples{margin-top:25px}
+#lr .examples h2{font-size:16px;margin-bottom:4px}
+#lr #ideas button{width:100%;font-weight:500;text-align:left;justify-content:space-between;line-height:1.45;border-bottom:1px solid var(--rule);padding:9px 2px;font-size:15.5px}
+#lr #ideas button::after{content:"↗";font-size:17px;flex-shrink:0}
+#lr footer{margin-top:24px;text-align:center}
+#lr #waiting{text-align:center;padding:90px 0;font-weight:650;font-size:21px}
+#lr #waiting small{font-weight:400;display:block;color:var(--gray);margin-top:6px}
+#lr #back{margin:12px 0}
+#lr .label{font-size:13px;letter-spacing:1.2px;text-transform:uppercase;color:var(--gray);font-weight:700;margin:5px 0}
+#lr #question{font-size:clamp(24px,3vw,31px);letter-spacing:-.6px;white-space:pre-wrap}
+#lr #answer,#lr #sources{border-top:1px solid var(--rule);margin-top:22px;padding-top:20px}
+#lr #claims{font-size:18px;line-height:1.68;max-width:72ch}
+#lr #claims p,#lr li{margin:10px 0}
+#lr ul{padding-left:22px;margin:12px 0}
+#lr h3{font-size:17px;line-height:1.4;margin-top:18px}
+#lr .cite{vertical-align:baseline;font-size:15px;display:inline-block;margin-left:5px;min-width:32px;min-height:29px;border-radius:5px;padding:1px 5px;background:#e8f1ff}
+#lr .card{border:1px solid #b9cbe1;border-radius:11px;padding:18px 20px;margin-top:12px;scroll-margin-top:52px}
+#lr .card h3{margin:0}
+#lr .where{color:var(--gray);font-size:15px;margin-top:4px}
+#lr .actions{justify-content:flex-start;gap:12px;flex-wrap:wrap;margin-top:14px}
+#lr .outline{border:1.5px solid var(--blue);border-radius:8px;padding:8px 16px;font-size:15px}
+#lr .outline:hover{background:var(--soft);text-decoration:none}
+#lr .quote{background:var(--soft);border-left:3px solid #8097b7;padding:14px 17px;margin-top:16px}
+#lr .quote p{margin-top:6px;font:17px/1.75 Georgia,serif;white-space:pre-line}
+#lr mark{background:#fff0b7;color:#23200d}
+#lr #another{margin-top:24px}
+#lr .return{margin-top:10px;font-size:14px}
+@media(max-width:680px){
+ #lr{padding:2px 18px 14px}
+ #lr header{min-height:62px}
+ #lr .brand{font-size:21px;gap:6px}
+ #lr .brand svg{width:24px}
+ #lr nav{font-size:14px;gap:14px}
+ #lr #home{padding-top:20px}
+ #lr #home h1,#lr .scope{text-align:left}
+ #lr .scope{margin:8px 0 15px;font-size:15px}
+ #lr #books{grid-template-columns:1fr;gap:8px}
+ #lr .book{flex-direction:row;align-items:center;padding:11px 12px;font-size:15px;gap:10px}
+ #lr .book span{font-size:13px}
+ #lr form{margin-top:18px}
+ #lr #claims{font-size:17px}
+ #lr .card{padding:14px}
+ #lr .actions{gap:9px}
+ #lr .outline{font-size:14px;padding:8px 11px}
+ #lr .quote{padding:11px}
+ #lr .quote p{font-size:16px}
+ #lr .cite{min-width:36px;min-height:34px}
+ #lr footer{text-align:left}
 }
-@media(max-width:700px){
- main{padding:43px 14px 16px}header{gap:6px;margin-bottom:14px}
- .lr .logo{font-size:25px;gap:7px}.logo svg{width:34px}
- #help{font-size:13px;gap:4px;padding:5px 10px}
- #guide{padding:14px;font-size:14px}
- .lr.hero{grid-template-columns:1fr}
- .intro{padding:22px 20px 8px;text-align:center;justify-self:center}
- .title{font-size:clamp(34px,9.4vw,43px);margin-bottom:10px}
- .subtitle{font-size:14px;max-width:335px}
- .illustration{min-height:clamp(146px,43vw,200px);mask-image:linear-gradient(transparent,#000 13%)}
- .art{object-fit:contain;object-position:63% center}
- .desk{width:100%;padding:14px;margin-top:14px}
- #build{margin-left:0}footer{gap:5px 12px}footer small:first-child{flex-basis:100%}
- .lr .eyebrow{letter-spacing:.1em}.library small{font-size:12px}
- form{grid-template-columns:1fr;gap:9px}.askline{min-height:50px;gap:5px;padding:5px 8px}
- .ideas{gap:6px}.ideas button{font-size:13px;padding:6px 10px}.ideas small{width:100%}
- button,.ideas button,.tabs button,.actions button,a{min-height:42px}
- .library>.line{flex-wrap:wrap;gap:4px}
- .paper{font-size:17px;padding:14px}
- .line{gap:6px}aside .line button,aside .line a{padding:6px 8px}.terms{font-size:12px}
-}
-@media(prefers-reduced-motion:reduce){#lr *{transition:none!important;animation:none!important}}
-
 """
 
 JS = r"""
 export default function mount({parentElement, data, setTriggerValue}) {
  const root=parentElement.querySelector('#lr')
- const $=selector=>root.querySelector(selector), all=selector=>[...root.querySelectorAll(selector)]
- const text=(node,value)=>{node.textContent=value;return node}
- const make=(tag,value)=>text(document.createElement(tag),value)
- const button=(label,fn)=>{const b=make("button",label);b.type="button";b.onclick=fn;return b}
- // Streamlit reruns Python on a submitted question. Keep gestures and bookmarks local.
- if(root.receive){root.send=setTriggerValue;root.receive(data.last);return}
  root.send=setTriggerValue
- const hero=$('.hero'),q=$('#q'),pending=$('#pending'),result=$('#result'),shelf=$('#shelf')
- const reduced=matchMedia('(prefers-reduced-motion: reduce)')
- let paused=reduced.matches,last=null,seen='',saved=[],index=0,context=false,focused=false,busy=false
- const animate=(node,frames,duration=350)=>{
-   if(paused||!node.animate)return
-   return node.animate(frames,{duration,easing:'cubic-bezier(.19,.8,.26,1)'})
+ if(root.receive){root.receive(data.last);return}
+ const $=sel=>root.querySelector(sel)
+ const el=(tag,text,cls='')=>{
+   const node=document.createElement(tag)
+   node.textContent=text
+   if(cls)node.className=cls
+   return node
  }
- const enter=node=>animate(node,[{opacity:0,transform:'translateY(12px)'},{opacity:1,transform:'none'}])
- const reveal=node=>{node.focus({preventScroll:true});node.scrollIntoView({block:'nearest',behavior:paused?'instant':'smooth'})}
- $('.art').src=data.art
- enter($('.intro'))
- animate($('.art'),[{opacity:.25},{opacity:1}],580)
- text($('#build'),data.preview?'Offline preview · Saved examples':'Build '+data.build)
- if(data.preview)text($('.terms'),'Offline preview. Choose an example to see the source. No question leaves this page.')
- const help=$('#help'),guide=$('#guide')
- function showHelp(open){
-   guide.hidden=!open;help.setAttribute('aria-expanded',open)
-   if(open)enter(guide)
+ const button=(label,fn,cls='')=>{
+   const b=el('button',label,cls); b.type='button';b.onclick=fn;return b
  }
- help.onclick=()=>showHelp(guide.hidden)
- // The scales respond to the pointer. A quiet sky draws nearby constellations.
- const canvas=$('canvas'),ctx=canvas.getContext('2d')
- let W=0,H=0,points=[],pointer=null,bursts=[],frame=0,prev=0,visible=true
- function resize(){
-   W=hero.clientWidth;H=hero.clientHeight
-   const ratio=Math.min(devicePixelRatio||1,2)
-   canvas.width=W*ratio;canvas.height=H*ratio;ctx.setTransform(ratio,0,0,ratio,0,0)
-   points=Array.from({length:W>620?58:27},(_,i)=>({x:((i*71.67)%100)*W/100,y:((i*23.17+15)%100)*H/100,r:i%11===0?2.3:.9,seed:i*3.2}))
-   run()
+ const link=(label,url,cls)=>{
+   const a=el('a',label,cls);a.href=url;a.target='_blank';a.rel='noopener noreferrer';return a
  }
- function draw(t){
-   frame=0
-   if(!root.isConnected||paused||!visible||!W||!H||document.hidden)return
-   frame=requestAnimationFrame(draw)
-   if(t-prev<31)return
-   prev=t;ctx.clearRect(0,0,W,H)
-   ctx.strokeStyle=ctx.fillStyle='#a7ecff'
-   for(const p of points){
-     let x=p.x+Math.sin(p.seed+t*.0006)*6,y=p.y+Math.cos(p.seed+t*.00032)*11
-     const d=pointer?Math.hypot(x-pointer.x,y-pointer.y):9999
-     if(d<125){
-       ctx.globalAlpha=(1-d/125)*.62;ctx.lineWidth=.9;ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(pointer.x,pointer.y);ctx.stroke()
-     }
-     ctx.globalAlpha=(.38+.29*Math.sin(p.seed+t*.0013))*(x<W*.46?.36:1)
-     const r=p.r+(d<86?1:0)
-     ctx.beginPath();ctx.moveTo(x-r,y);ctx.lineTo(x,y-r*1.8);ctx.lineTo(x+r,y);ctx.lineTo(x,y+r*1.8);ctx.fill()
-   }
-   bursts=bursts.filter(b=>t-b.start<860)
-   for(const b of bursts){
-     let f=Math.max(0,(t-b.start)/860)
-     ctx.globalAlpha=(1-f)*.85
-     for(let n=0;n<17;n++){
-       const a=n*2.4,d=(18+n*4)*Math.sqrt(f)
-       ctx.beginPath();ctx.arc(b.x+Math.cos(a)*d,b.y+Math.sin(a)*d+26*f*f,2*(1-f),0,7);ctx.fill()
-     }
-   }
-   ctx.globalAlpha=1
+ const q=$('#q'),guide=$('#guide')
+ let seen='',busy=false,last=null,selected=null
+ const panels={
+   how:['How it works','Ask in English about one of the three Acts. We look for relevant passages and use Groq to explain them in plain English.','Choose a number next to an answer to read the original words. If the documents don’t support an answer, we’ll say so.', 'Build ID · '+data.build],
+   help:['Help','Ask one question at a time. Choose an example to fill the box, then select Ask Question. Leave out names, phone numbers and other personal details.','View PDF opens India Code in a new tab. If it opens on the cover, go to the PDF page shown on the source card.']
  }
- function run(){if(!frame&&!paused&&visible&&W&&H&&!document.hidden)frame=requestAnimationFrame(draw)}
- const ro=new ResizeObserver(resize);ro.observe(hero)
- const io=new IntersectionObserver(entries=>{visible=entries[0].isIntersecting;run()});io.observe(hero)
- function motion(){
-   root.classList.toggle('paused',paused)
-   $('#motion').setAttribute('aria-checked',!paused)
-   text($('.setting'),paused?'Off':'On')
-   if(paused){root.getAnimations?.({subtree:true}).forEach(a=>a.cancel());ctx.clearRect(0,0,W,H);pointer=null;bursts=[];root.style.setProperty('--tilt','0deg')}
-   else run()
+ function panel(which){
+   selected=which===selected?null:which
+   guide.hidden=!selected;guide.replaceChildren()
+   for(const key of Object.keys(panels))$('#'+key).setAttribute('aria-expanded',String(key===selected))
+   if(selected)panels[selected].forEach((s,i)=>guide.append(el(i?'p':'strong',s)))
  }
- $('#motion').onclick=()=>{paused=!paused;motion()}
- motion();resize()
- hero.onpointermove=e=>{
-   if(paused||!W)return
-   const rect=hero.getBoundingClientRect();pointer={x:e.clientX-rect.left,y:e.clientY-rect.top}
-   root.style.setProperty('--tilt',((pointer.x/W-.5)*20)+'deg')
-   root.style.setProperty('--x',pointer.x+'px');root.style.setProperty('--y',pointer.y+'px')
+ for(const key of Object.keys(panels))$('#'+key).onclick=()=>panel(key)
+ root.addEventListener('keydown',e=>{if(e.key==='Escape'&&selected){$('#'+selected).focus();panel(null)}})
+ function show(page){
+   for(const name of ['home','reading','waiting'])$('#'+name).hidden=page!==name
+   panel(null)
+   root.scrollIntoView({block:'start'})
  }
- hero.onpointerdown=e=>{if(paused)return;hero.onpointermove(e);if(pointer)bursts=[...bursts.slice(-4),{...pointer,start:performance.now()}]}
- hero.onpointerleave=()=>{pointer=null;root.style.setProperty('--tilt','0deg');root.style.setProperty('--x','78%');root.style.setProperty('--y','50%')}
- const resume=()=>{if(!root.isConnected){ro.disconnect();io.disconnect();document.removeEventListener('visibilitychange',resume)}else run()}
- document.addEventListener('visibilitychange',resume)
- // Open the library without changing what search covers.
- data.books.forEach(book=>{
-   const b=button('',()=>{
-     const close=b.getAttribute('aria-expanded')==='true'
-     all('.book').forEach(n=>n.setAttribute('aria-expanded',n===b&&!close))
-     shelf.hidden=close;if(close)return
-     text($('#shelf strong'),book.name);text($('#shelf span'),book.count+' sections')
-     $('#shelf a').href=book.url;enter(shelf);shelf.scrollIntoView({block:'nearest',behavior:paused?'instant':'smooth'})
-   })
-   b.className='book';b.setAttribute('aria-expanded','false');b.setAttribute('aria-controls','shelf')
-   const [title,year]=book.name.split(', '),span=make('span',title);span.append(make('small',year+' · '+book.count+' sections'))
-   b.append(make('b',book.short),span);$('#books').append(b)
- })
- function resizeInput(){
-   q.style.height='auto';q.style.height=(q.scrollHeight+1)+'px';$('#clear').hidden=!q.value||busy
-   all('.ideas button').forEach(b=>b.classList.toggle('active',q.value===data.examples[b.textContent]))
+ for(const book of data.books){
+   const a=link('',book.url,'book')
+   a.append(el('strong',book.name),el('span','View PDF ↗'))
+   a.setAttribute('aria-label','View PDF for '+book.name+' in a new tab')
+   $('#books').append(a)
  }
- function reset(value=''){
-   if(busy)return
-   root.classList.remove('reading');last=null;result.hidden=true;showHelp(false)
-   q.value=value;resizeInput();text($('#notice'),'');q.focus()
+ function edit(value){
+   q.value=value;q.oninput();q.focus();q.setSelectionRange(q.value.length,q.value.length)
  }
- q.oninput=()=>{resizeInput();text($('#notice'),'')}
+ q.oninput=()=>{$('#count').textContent=q.value.length+' / 500';$('#notice').textContent='';q.removeAttribute('aria-invalid')}
  q.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('#ask').requestSubmit()}}
- $('#clear').onclick=$('#reset').onclick=()=>reset()
- for(const [label,value] of Object.entries(data.examples))$('.ideas').append(button(label,()=>reset(value)))
-
- function lock(on){
-   busy=on;pending.hidden=!on;q.readOnly=on
-   for(const b of all('.primary,.ideas button,#saveditems button'))b.disabled=on
-   resizeInput()
- }
- $('#ask').onsubmit=e=>{
-   e.preventDefault()
+ for(const value of data.examples)$('#ideas').append(button(value,()=>edit(value)))
+ $('#back').onclick=()=>{show('home');edit(last.question)}
+ $('#another').onclick=()=>{show('home');edit('')}
+ $('#retry').onclick=()=>ask(last.question)
+ $('#ask').onsubmit=e=>{e.preventDefault();ask(q.value.trim())}
+ function ask(question){
    if(busy)return
-   const question=q.value.trim()
-   if(!question||question.length>500){text($('#notice'),'Enter a question with 1 to 500 characters.');q.focus();return}
-   if(data.preview&&!Object.hasOwn(data.examplesByQuestion,question)){
-     text($('#notice'),'Choose one of the three examples in this offline preview.');return
+   if(!question||question.length>500){
+     $('#notice').textContent='Enter a question of up to 500 characters.'
+     q.setAttribute('aria-invalid','true');q.focus();return
    }
-   showHelp(false);text($('#notice'),'');result.hidden=true;lock(true)
+   busy=true;show('waiting');$('#waiting').focus({preventScroll:true})
    const id=Date.now().toString(36)+'-'+Math.random().toString(36).slice(2)
-   if(data.preview)setTimeout(()=>render(data.examplesByQuestion[question]),paused?0:620)
-   else root.send('request',{id,question})
+   root.send('request',{id,question})
  }
- function focusMode(on){
-   focused=on;$('.spread').classList.toggle('focused',on)
-   text($('#expand'),on?'Back to answer':'Expand source');$('#expand').setAttribute('aria-expanded',on)
- }
- $('#expand').onclick=()=>{focusMode(!focused);enter($('aside'));reveal(focused?$('aside'):result)}
- root.onkeydown=e=>{
-   if(e.key!=='Escape')return
-   if(!guide.hidden){showHelp(false);help.focus()}
-   else if(focused){focusMode(false);reveal(result)}
- }
- function source(i,jump=false,full=false){
-   index=i;context=full
-   const c=last.cards[i],paper=$('.paper')
-   text($('aside h3'),c.act);text($('.where'),'Section '+c.section+' · PDF start page '+c.page)
-   const a=$('#pdf');a.hidden=!c.url;if(c.url)a.href=c.url
-   all('.cite,.tabs button').forEach(b=>{const match=Number(b.dataset.index)===i;b.classList.toggle('active',match);b.setAttribute('aria-pressed',match)})
-   paper.replaceChildren()
-   const start=c.quote?c.text.indexOf(c.quote):-1
-   $('#context').hidden=start<0||c.quote===c.text;text($('#context'),full?'Show only quote':'Show full passage')
-   if(start<0)text(paper,c.text)
-   else{
-     const mark=make('mark',c.quote)
-     paper.append(full?c.text.slice(0,start):'',mark,full?c.text.slice(start+c.quote.length):'')
-     animate(mark,[{backgroundPosition:'100% 0',color:'var(--ink)'},{backgroundPosition:'0% 0',color:'var(--marked)'}],660)
+ function card(c,i){
+   const box=el('article','','card'),actions=el('div','','actions'),quote=el('div','','quote')
+   const name='['+i+'] '+c.act
+   box.id='source-'+i
+   box.append(el('h3',name),el('p','Section '+c.section+' · PDF '+(c.page.includes('–')?'pages ':'page ')+c.page,'where'))
+   const toggle=button('',()=>expand(quote.hidden),'outline')
+   const pdf=link('View PDF ↗',c.url,'outline')
+   pdf.setAttribute('aria-label','View PDF for '+name+', page '+c.page+' in a new tab')
+   actions.append(toggle,pdf)
+   quote.id='quote-'+i; toggle.setAttribute('aria-controls',quote.id)
+   const words=el('p','')
+   // Highlight the exact source excerpt. Never insert model or user content as HTML.
+   words.append(el('mark',c.quote))
+   quote.append(el('strong','Original legal text'),words)
+   let origin=null
+   const back=button('↑ Back to answer',()=>{const target=origin||$('#question');target.focus();target.scrollIntoView({block:'center'})},'return')
+   quote.append(back)
+   box.append(actions,quote)
+   $('#cards').append(box)
+   function expand(open){
+     toggle.textContent=open?'Hide quoted text ▴':'Show quoted text ▾'
+     toggle.setAttribute('aria-expanded',String(open));quote.hidden=!open
    }
-   enter(paper);if(jump)reveal($('aside'))
- }
- $('#context').onclick=()=>source(index,false,!context)
- function savedList(){
-   $('.saved').hidden=!saved.length;$('#saveditems').replaceChildren()
-   for(const entry of saved)$('#saveditems').append(button(entry.question,()=>{if(!busy)render(entry)}))
-   const pinned=last&&saved.some(s=>s.id===last.id)
-   text($('#pin'),pinned?'★ Saved in tab':'☆ Save in tab');$('#pin').setAttribute('aria-pressed',!!pinned)
- }
- $('#pin').onclick=()=>{if(!last)return;saved=saved.some(s=>s.id===last.id)?saved.filter(s=>s.id!==last.id):[last,...saved];savedList();enter($('.saved'))}
- $('#forget').onclick=()=>{saved=[];savedList()}
- $('#copy').onclick=async()=>{
-   const value=last.cards.map(c=>c.claim+' '+c.tag+'\n'+c.act+' · Section '+c.section+' · PDF p. '+c.page+'\n'+c.url).join('\n\n')
-   try{await navigator.clipboard.writeText(value);text($('#copy'),'Copied ✓')}
-   catch{const box=make('textarea','');box.value=value;box.readOnly=true;box.setAttribute('aria-label','Select and copy answer');$('#claims').append(box);box.select();text($('#copy'),'Select and copy')}
+   expand(false)
+   return trigger=>{
+     origin=trigger;expand(true);toggle.focus({preventScroll:true});box.scrollIntoView({block:'start'})
+   }
  }
  function render(reply){
-   if(!reply)return
-   lock(false)
-   if(reply.status==='invalid'){text($('#notice'),'Enter a question with 1 to 500 characters.');return}
-   last=reply;const {status,cards}=reply
-   root.classList.add('reading');result.hidden=false;q.value=reply.question;resizeInput()
-   focusMode(false);$('.spread').classList.toggle('single',!cards.length);$('aside').hidden=!cards.length
-   text($('#state'),reply.excerpt?'Source excerpt':({answered:'Answer with sources',refused:'Insufficient evidence',service_error:'Answer service unavailable',app_error:'Search unavailable'})[status])
-   text($('article h2'),reply.question);$('.tabs').replaceChildren();$('#claims').replaceChildren()
-   $('.actions').hidden=status!=='answered'||!!reply.excerpt;text($('#copy'),'Copy with sources')
-   if(status==='refused')$('#claims').append(make('p',"I couldn't find enough support in these documents."),make('small',reply.calls?'Related text was found, but it did not support a checked answer.':'Try asking about one of the three Acts below.'))
-   if(status==='service_error')$('#claims').append(make('p',(['missing_api_key','AuthenticationError','PermissionDeniedError'].includes(reply.reason)?'The AI service is unavailable.':'Please try again later.')+' You can still read the matching passages.'))
-   if(status==='app_error')$('#claims').append(make('p','Check the search index and model, then try again.'))
-   cards.forEach((c,i)=>{
-     const b=button(c.tag+' · Section '+c.section+' ↗',()=>source(i,true));b.className='cite';b.dataset.index=i
-     const p=make('p',c.claim);if(c.claim)p.append(document.createElement('br'));p.append(b);$('#claims').append(p)
-     if(cards.length>1){
-       const tab=button(c.tag+' · Section '+c.section,()=>source(i));tab.dataset.index=i;$('.tabs').append(tab)
-     }
-   })
-   text($('#meta'),(data.preview?reply.time:reply.time+' · '+reply.calls+' AI request'+(reply.calls===1?'':'s'))+(reply.logged?'':' · Local log unavailable'))
-   if(cards.length)source(0)
-   savedList();enter(result);reveal(result)
+   last=reply;busy=false
+   if(reply.status==='invalid'){show('home');edit('');$('#notice').textContent='Please enter a question.';return}
+   const ok=reply.status==='answered',service=reply.status==='service_error'
+   $('#question').textContent=reply.question
+   $('#sources').hidden=!reply.cards.length
+   $('#sourceTitle').textContent=ok?'Sources':'Matching passages'
+   $('#retry').hidden=!service&&reply.status!=='app_error'
+   const body=$('#claims')
+   body.replaceChildren();$('#cards').replaceChildren()
+   const open=reply.cards.map((c,i)=>card(c,i+1))
+   $('#heading').textContent=ok?'Answer':service||reply.status==='app_error'?'Answer unavailable':'Not enough information'
+   if(ok){
+     const list=reply.claims.length>2?el('ul',''):null
+     reply.claims.forEach((line,index)=>{
+       const item=el(list&&index?'li':'p',line.text)
+       for(const i of line.links){
+         const cite=button('['+i+']',()=>open[i-1](cite),'cite')
+         cite.setAttribute('aria-label','Read source '+i+' for this sentence')
+         cite.setAttribute('aria-controls','quote-'+i)
+         item.append(cite)
+       }
+       if(list&&index)list.append(item);else body.append(item)
+     })
+     if(list)body.append(list)
+     if(reply.follow)body.append(el('h3',reply.follow.heading),el('p',reply.follow.text))
+   }else if(service){
+     const hint=reply.reason==='RateLimitError'?'The answer service is busy. Please try again later.':'The answer service is unavailable. Please try again later.'
+     body.append(el('p',hint))
+     if(open.length)body.append(el('p','You can still read the passages below. They may not answer your question.'))
+   }else if(reply.status==='app_error'){
+     body.append(el('p','We couldn’t search the documents. Please try again.'))
+   }else{
+     body.append(el('p',"I couldn't find enough support in these documents."),el('p','Try asking about one specific rule in the three Acts.'))
+   }
+   show('reading');$('#question').focus({preventScroll:true})
  }
  root.receive=reply=>{if(reply&&reply.id!==seen){seen=reply.id;render(reply)}}
  root.receive(data.last)
- resizeInput()
 }
-
 """
 
 if __name__ == "__main__":
