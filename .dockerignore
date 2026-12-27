@@ -1,0 +1,22 @@
+# Only these files can enter the build context.
+**
+!requirements-ci.txt
+!requirements-test.txt
+!tests/pdf_checks.py
+!data/MANIFEST.md
+!data/raw/information_technology_act_2000.pdf
+!data/raw/consumer_protection_act_2019.pdf
+!data/raw/rti_act_2005.pdf
+!src/build_chunks.py
+!src/build_index.py
+!src/chunk.py
+!src/extract.py
+!src/generate.py
+!src/grounding.py
+!src/qualifications.py
+!src/search.py
+!app/app.py
+!docker/release.py
+.env
+.env.*
+.streamlit/secrets.toml
