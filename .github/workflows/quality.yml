@@ -46,3 +46,18 @@ jobs:
           name: quality-report
           path: quality.xml
           if-no-files-found: warn
+      - name: Build the CPU image after quality checks
+        run: docker build --build-arg RELEASE_SHA="$GITHUB_SHA" -t lawrag:check .
+      - name: Verify offline startup without credentials
+        run: |
+          set -eu
+          container=$(docker run --detach --network none lawrag:check)
+          trap 'docker logs "$container"; docker rm -f "$container" >/dev/null' EXIT
+          for attempt in {1..60}; do
+            case $(docker inspect --format '{{.State.Status}}:{{.State.Health.Status}}' "$container") in
+              running:healthy) exit 0 ;;
+              exited:*|*:unhealthy) exit 1 ;;
+            esac
+            sleep 2
+          done
+          exit 1
