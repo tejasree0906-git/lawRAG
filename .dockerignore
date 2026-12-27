@@ -12,6 +12,7 @@
 !src/chunk.py
 !src/extract.py
 !src/generate.py
+!src/evidence_check.py
 !src/grounding.py
 !src/qualifications.py
 !src/search.py

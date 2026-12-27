@@ -142,6 +142,11 @@ def preserve_conditions(points, sources):
         claim = claim.replace("the same possibility of late admission for sufficient cause", "late appeals possible for a good reason")
         claim = claim.replace("if it deems fit", "if it finds this appropriate")
         claim = claim.replace("within 120 days of the Act", "within 120 days of the Act being passed") if claim.endswith("120 days of the Act.") else claim
+        claim = re.sub(r"\bshall not\b", "must not", claim, flags=re.I)
+        claim = re.sub(r"\bshall\b", "must", claim, flags=re.I)
+        claim = claim.replace("is entitled to", "has the right to")
+        claim = claim.replace("in the event that", "if").replace("in order to", "to")
+        claim = claim.replace("prior to the", "before the").replace("subsequent to the", "after the")
         # Preserve a trace of which claims received wording changes.
         result.append(dict(p,claim=claim,origin="edited" if p["claim"]!=claim else "model"))
 
@@ -162,7 +167,7 @@ def preserve_conditions(points, sources):
         qualify("except those that may be necessary for contacting", r"reason|why", r"contact",
                 "You only need to give the personal details needed to contact you.")
         qualify("at regular intervals through various means", r"disclos|publish", r"regular",
-                "The authority should share information regularly in ways people can easily access, including online.")
+                "The authority should publish information at regular intervals. It should use several ways to reach people, including the internet.")
         qualify("does not receive a decision within the time specified", r"appeal", r"not received in time|no decision|misses the deadline",
                 "You can appeal if the authority misses the deadline or you disagree with its decision.")
         qualify("such officer may admit the appeal after the expiry", r"appeal", r"officer may (?:still )?accept|late first appeal",

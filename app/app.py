@@ -42,7 +42,7 @@ def build_id():
     if len(commit) == 40 and all(ch in "0123456789abcdef" for ch in commit):
         return "git-" + commit[:12]
     digest = hashlib.sha256()
-    for path in (Path(__file__), SRC / "grounding.py", SRC / "qualifications.py",
+    for path in (Path(__file__), SRC / "grounding.py", SRC / "qualifications.py", SRC / "evidence_check.py",
                  SRC / "generate.py", SRC / "search.py",
                  ROOT / "requirements.txt", ROOT / "data/processed/index_report.json"):
         if path.is_file():
@@ -69,9 +69,11 @@ def run_with_retries(question, backend, wait=time.sleep, client=None):
             if delay:
                 wait(delay)
             # generate.py already sets timeout=20 and max_retries=0.
-            result = backend.answer_question(question, retrieve=lookup, client=client)
+            result = backend.answer_question(question, retrieve=lookup, client=client,
+                                             schema_retry=(attempts == 0))
             attempts += result["attempts"]
-            if result["status"] != "service_error" or result["reason"] not in TEMPORARY:
+            if (result["status"] != "service_error" or result["reason"] not in TEMPORARY
+                    or result.get("stop_retry") or attempts >= 3):
                 break
         result["attempts"] = attempts
         return result

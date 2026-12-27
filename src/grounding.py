@@ -47,6 +47,78 @@ def library():
     return by_id,sections
 
 
+
+# Restrict a named Act before comparing section numbers across statutes.
+ACT_NAMES = (
+    (r"\b(?:rti|right to information)\b", "Right to Information"),
+    (r"\b(?:consumer protection|cpa)\b", "Consumer Protection"),
+    (r"\b(?:information technology|it act)\b", "Information Technology"),
+)
+
+
+def scope(question):
+    names = [name for pattern, name in ACT_NAMES if re.search(pattern, question, re.I)]
+    numbers = re.findall(r"\b(?:section|sec\.?)\s*(\d+[a-z]*)\b", question, re.I)
+    return names, {x.upper() for x in numbers}
+
+
+def topic_score(question, s):
+    """Reward the actual subject and action, especially in the heading."""
+    query = words(question)
+    title = words(s["title"])
+    common = query & title
+    if not common:
+        return 0
+    return .18 * len(common) / max(len(title), len(query))
+
+
+def candidate_sections(question, ranked, scores, definition):
+    """Keep independent routes to relevant law, even when a heading outranks a vector."""
+    names, numbers = scope(question)
+    pool = [(value, s, group) for value, s, group in ranked
+            if (not names or any(s["act"].startswith(n) for n in names))
+            and (not numbers or s["section"].upper() in numbers)]
+    if not pool:
+        return []
+    if numbers and not names and len({s["act"] for _, s, _ in pool}) > 1:
+        return []  # The same number occurs in several Acts.
+    first = pool[0]
+    if numbers or (definition and "definition" in first[1]["title"].lower()):
+        return [first]
+    if first[1]["section"] == "10A" and first[1]["act"].startswith("Information Technology"):
+        return [first]  # Keep the existing single-clause guard.
+
+    def similarity(item):
+        s = item[1]
+        return scores.get((s["act"], s["section"]), 0)
+
+    query = words(question)
+    def lexical(item):
+        s = item[1]
+        # A term in a title is useful even when the passage is outside the top five.
+        title = words(s["title"])
+        shared = query & title
+        if not shared or "definition" in title:
+            return 0
+        coverage = len(shared) / max(1, len(query))
+        precision = len(shared) / max(1, len(title))
+        return coverage + precision
+
+    result = [first]
+    vector = max(pool, key=similarity)
+    if vector != first and similarity(vector) >= .35:
+        result.append(vector)
+    heading = max(pool, key=lexical)
+    if heading not in result and lexical(heading) >= .95:
+        result.append(heading)
+    for item in pool[1:]:
+        if len(result) >= 3 or item[0] < first[0] - .25:
+            break
+        if item not in result and (similarity(item) or lexical(item) >= .65):
+            result.append(item)
+    return result
+
+
 def context(question, matches):
     """Use the vector threshold first, then rank sections and restore nearby clauses."""
     if not matches or not matches[0].get("chunk_id","").startswith("section_"):
@@ -67,7 +139,7 @@ def context(question, matches):
         semantic = scores.get(key,0)
         title_hits = query & title
         hit = len(query & body) / max(1,len(query))
-        score = semantic + .24*hit + .08*len(title_hits)
+        score = semantic + .24*hit + .08*len(title_hits) + topic_score(question, s)
         if title_hits and title <= query:
             score += .18
         if len(title_hits) >= 2:
@@ -96,9 +168,11 @@ def context(question, matches):
                         break
         ranked.append((score,s,group))
     ranked.sort(key=lambda x:x[0],reverse=True)
+    candidates = candidate_sections(question, ranked, scores, is_definition)
     selected = []
-    for score,s,group in ranked[:2]:
-        if len(selected)>=5 or score < ranked[0][0]-.12 or len(selected)>=2:
+    for position, (score, s, group) in enumerate(candidates):
+        remaining = 5 - len(selected)
+        if not remaining:
             break
         start,stop=0,len(s["text"])
         if "definition" in s["title"].lower() and is_definition:
@@ -114,17 +188,35 @@ def context(question, matches):
                       int(any(m["chunk_id"]==p["chunk_id"] for m in matches)))
             start=max(start,min(stop-4800,pivot["start_char"]-1700))
             stop=min(stop,start+4800)
-        # Keep complete clauses in their original order, without overlapping fragments.
-        for a,b in spans(s["text"],start,stop):
-            if len(selected)==5:
+        # Preserve all the primary rule's clauses. Reserve space for a competing
+        # section instead of spending every available tag on one long list.
+        spans_here = list(spans(s["text"], start, stop))
+        if position == 0:
+            slots = 4
+            if len(spans_here) > slots:
+                spans_here = spans_here[:slots-1] + [(spans_here[slots-1][0], stop)]
+        else:
+            room = 6800 - sum(len(m["text"]) for m in selected)
+            if room < 180:
                 break
+            if stop-start <= min(2800, room):
+                spans_here = [(start, stop)]
+            else:
+                def relevance(bounds):
+                    a, b = bounds
+                    return len(query & words(s["text"][a:b]))
+                choices = [item for item in spans_here if item[1]-item[0] <= room]
+                if not choices:
+                    continue
+                spans_here = [max(choices, key=relevance)]
+        for a,b in spans_here:
             pages=[pg["page"] for pg in s["page_map"] if pg["start"]<b and a<pg["end"]]
             ids=[p["chunk_id"] for p in group if p["start_char"]<b and a<p["end_char"]]
             selected.append(dict(chunk_id=f"{ids[0]}:{a}-{b}",index_ids=ids,
                 sections=[s["section"]],act=s["act"],titles=[s["title"]],pages=pages,
                 start_page=pages[0],end_page=pages[-1],text=s["text"][a:b],
                 rank=len(selected)+1,score=scores.get((s["act"],s["section"]))))
-    return selected or matches
+    return selected
 
 
 def spans(text,start,stop):
