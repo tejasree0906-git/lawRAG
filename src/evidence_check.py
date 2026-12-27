@@ -119,3 +119,83 @@ def verify_points(points, sources, question=""):
                 return [], "insufficient_evidence"
         checked.extend(refs)
     return checked, "citation_checked"
+
+
+# Direct attention to small clauses that can change the main rule. These are
+# reading prompts only. The retrieved text remains the sole source of facts.
+_CHECKS = (
+    (r"subject to|without prejudice|notwithstanding", "How other rules still apply"),
+    (r"provided(?: also| further)? that|except|unless|other than|does not apply",
+     "Who or what is excluded and every exception"),
+    (r"within|after the expiry|sufficient cause", "Deadline, starting event and late requests"),
+    (r"explanation|means|includes", "Definitions and special cases"),
+    (r"knowingly|knowing|dishonestly|fraudulently|intentionally|reason to believe",
+     "What the person did and what they had to know or intend"),
+    (r"grounds? of|grounds? for|reasons? for", "Permitted reasons"),
+    (r"opportunity|heard|notice", "Notice and the chance to respond"),
+)
+
+
+def clause_checks(text):
+    return [label for pattern, label in _CHECKS
+            if re.search(r"\b(?:" + pattern + r")\b", text, re.I)]
+
+
+def _missing_details(text, answer):
+    """Find short, self-contained qualifiers. Never cut off a longer clause."""
+    # Keep the original spelling and punctuation. Don't turn an extract into
+    # an independent legal conclusion or interpret an unresolved cross-reference.
+    def extracts(pattern):
+        for match in re.finditer(pattern, text, re.I):
+            yield match[0].strip()
+
+    for excerpt in extracts(r"\bwithin [^,;:.]{1,90}(?=[,;:.])"):
+        times = {q for q in quantities(excerpt) if q[1] in {"day", "hour", "week", "month", "year"}}
+        if times - quantities(answer):
+            yield "Check the time limit", excerpt
+    for excerpt in extracts(r"\b(?:except|other than|unless)\b[^,;:.]{2,90}(?=[;:.])"):
+        key = _terms(excerpt) - words("unless except other than")
+        if key and not key & _terms(answer):
+            yield "Check the exception", excerpt
+    for excerpt in extracts(r"\bprovided(?: also| further)? that no\b[^.;:]{4,185}[.]"):
+        key = _terms(excerpt) - _GENERIC - words("provided further also not unless")
+        if "unless" in excerpt.lower():
+            condition = re.split(r"\bunless\b", excerpt, flags=re.I)[-1]
+            if len((_terms(condition) - _GENERIC) & _terms(answer)) >= 3:
+                continue
+        if len(key - _terms(answer)) >= 3 and len(key & _terms(answer)) < len(key) / 2:
+            yield "Check this restriction", excerpt
+    for excerpt in extracts(r"\b(?:knowingly|knowing|dishonestly|fraudulently|intentionally)\b[^,;:.]{1,115}(?=[,;:.])"):
+        if not re.search(r"\b(?:know\w*|knew|believ\w*|dishonest\w*|fraud\w*|intent\w*)\b", answer, re.I):
+            yield "Check what the person had to know or intend", excerpt
+    for excerpt in extracts(r"\bExplanation[.]\s*[–—-]\s*[^.;:]{5,155}\bmeans [^.;:]{2,65}[.]"):
+        meaning = re.split(r"\bmeans ", excerpt, flags=re.I)[-1]
+        if _terms(meaning) and not _terms(meaning) & _terms(answer):
+            yield "Check the definition", excerpt
+
+
+def preserve_limits(points, sources):
+    """Flag potential omissions alongside the answer, using exact cited words."""
+    if not points or any(p["limited_ground"] for p in points):
+        return points
+    result = list(points)
+    for tag in dict.fromkeys(p["tag"] for p in points):
+        row = sources[tag]
+        same = [p for p in points if _key(p) == _key(row)]
+        text = " ".join(row["text"].split())
+        # A fragment of a long list could impose an unrelated condition.
+        if (sum(_key(s) == _key(row) for s in sources.values()) != 1
+                or len(text) > 1500 or re.search(r":(?!0-)\d+-\d+$", row["chunk_id"])):
+            continue
+        if not text.endswith((".", "]")):
+            continue
+        answer = " ".join(p["claim"] for p in same)
+        ref = next(p for p in same if p["tag"] == tag)
+        seen = set()
+        for label, excerpt in _missing_details(text, answer):
+            if any(excerpt in x for x in seen) or excerpt not in ref["quote"]:
+                continue
+            seen.add(excerpt)
+            note = f"{label}. The source says “{excerpt}”"
+            result.append(dict(ref, claim=note, origin="source_warning"))
+    return result

@@ -115,3 +115,40 @@ def test_retry_budget_on_late_schema_error():
     timeout = APITimeoutError(request=httpx.Request("POST","https://example.invalid"))
     result, send = simulate([timeout,timeout,provider_error(BadRequestError,400,"json_validate_failed")])
     assert result["status"] == "service_error" and send.call_count == 3
+
+
+@pytest.mark.parametrize("source,claim,missing", [
+    ("Readers may return books within seven days of borrowing.",
+     "Readers may return books.", "within seven days of borrowing"),
+    ("Readers may borrow books except rare manuscripts.",
+     "Readers may borrow books.", "except rare manuscripts"),
+    ("Readers may borrow books. Provided that no visitor may borrow a rare manuscript.",
+     "Readers may borrow books.", "Provided that no visitor may borrow a rare manuscript."),
+    ("Whoever intentionally damages a book, may lose library access.",
+     "A reader who damages a book may lose library access.", "intentionally damages a book"),
+    ("Readers may borrow items. Explanation.—An item means a printed book.",
+     "Readers may borrow items.", "An item means a printed book."),
+])
+def test_short_rule_flags_unmentioned_limits(source, claim, missing):
+    row = passage(source)
+    sources = {"[S1]": row}
+    assert generate.clause_checks(source)
+    points = generate.preserve_limits([point(claim, row)], sources)
+    checked, reason = verify_points(points, sources)
+    assert reason == "citation_checked" and len(checked) == 2
+    assert checked[-1]["origin"] == "source_warning"
+    assert missing in checked[-1]["claim"] and missing in checked[-1]["quote"]
+    assert checked[-1]["tag"] == "[S1]"
+
+
+def test_no_duplicate_deadline_or_borrowed_exception():
+    row = passage("Readers may return books within seven days of borrowing.")
+    another = passage("Readers may borrow books except rare manuscripts.", "5", "two")
+    points = [point("Readers may return books within 7 days of borrowing.", row)]
+    assert generate.preserve_limits(points, {"[S1]": row, "[S2]": another}) == points
+
+
+def test_incomplete_passage_cannot_supply_an_extra_condition():
+    row = passage("Readers may return books within seven days of borrowing.", key="book:45-100")
+    points = [point("Readers may return books.", row)]
+    assert generate.preserve_limits(points, {"[S1]": row}) == points
