@@ -1,0 +1,14 @@
+# Portable packages required by tests and the search pipeline.
+-r requirements-test.txt
+chromadb==1.5.9
+groq==1.7.0
+httpx==0.29.0
+huggingface_hub==2.8.0
+numpy==2.5.5
+pydantic==2.14.4
+pymupdf==2.3
+python-dotenv==1.2.4
+sentence-transformers==6.3.0
+streamlit==1.69.0
+torch==2.16.0
+transformers==5.27.1

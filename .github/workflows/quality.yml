@@ -1,0 +1,48 @@
+name: LawRAG quality
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: PDF, search and answer checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ANONYMIZED_TELEMETRY: "False"
+      HF_HOME: ${{ github.workspace }}/model_cache
+      PYTHON_DOTENV_DISABLED: "1"
+      LAWRAG_REQUIRE_QUALITY: "1"
+      TOKENIZERS_PARALLELISM: "false"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements-ci.txt
+            requirements-test.txt
+      - name: Install CPU test environment
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.16.0
+          python -m pip install -r requirements-ci.txt
+          python -m pip check
+      - name: Download and verify the three Acts
+        run: python tests/pdf_checks.py --fetch
+      - name: Run answer checks and rebuild a temporary search index
+        run: python -m pytest -q -s --tb=short --junitxml=quality.xml
+      - name: Save test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-report
+          path: quality.xml
+          if-no-files-found: warn
