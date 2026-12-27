@@ -61,3 +61,18 @@ jobs:
             sleep 2
           done
           exit 1
+      - name: Check offline retrieval and reject mismatched assets
+        run: |
+          docker run --rm --network none -e DISPOSABLE_TEST=1 -i lawrag:check python - < tests/container_checks.py
+          docker image inspect --format '{{.Id}} {{.Size}} {{.Architecture}}' lawrag:check > image.txt
+          docker run --rm --network none lawrag:check cat data/processed/release.json > release.json
+          docker run --rm --network none lawrag:check cat installed.txt > installed.txt
+      - name: Save the tested image manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-manifest
+          path: |
+            image.txt
+            release.json
+            installed.txt
+          if-no-files-found: error
