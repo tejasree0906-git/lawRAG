@@ -17,7 +17,7 @@ if __name__ == "__main__":
     os.environ["HF_HUB_OFFLINE"] = "1"
 
 from grounding import context, words
-from evidence_check import verify_points
+from evidence_check import clause_checks, preserve_limits, verify_points
 from qualifications import preserve_conditions
 from search import INITIAL_THRESHOLDS, search
 
@@ -50,6 +50,13 @@ Otherwise return ANSWER. Give the direct answer first. Use short sentences and
 ordinary words. Use "must" for duties, "may" for discretion and "up to" for caps.
 Never turn an exception into a guarantee. Include all relevant alternatives,
 conditions, hearing rights and exceptions. Keep numbers and units exact.
+Read the whole rule before answering. Even for a short question about the result,
+explain who qualifies, when it does not apply and any special meaning of a term.
+For each applicable check in the chosen passage, explain the effect in everyday
+words. Include the start of a time limit and what happens after it. For offences,
+include the required conduct and intent before stating any penalty. Explain
+each separate exception. Do not assume that facts in the question are proven.
+Use everyday verbs. Explain technical words when you first use them. Keep each sentence under 22 words if possible.
 Read every continuation before finishing a list. Use one point per idea.
 For EACH point, identify the exact passage containing its words or fact.
 Copy the source ID including brackets. Use different IDs when a list continues.
@@ -121,6 +128,9 @@ def ask_groq(client, question, sources, *, strict=True):
     data = {"question": question, "passages": passages}
     for tag, item in passages.items():
         item["heading"] = " ".join(sources[tag].get("titles", []))
+        checks = clause_checks(item["text"])
+        if checks:
+            item["checks"] = checks
     guidance = reading_checks(" ".join(p["text"] for p in passages.values()))
     schema = Reply.model_json_schema()
     # Restrict the wording only for the verified, single-source electronic-form rule.
@@ -364,6 +374,7 @@ def answer_question(question, model_key="minilm", *, retrieve=search, client=Non
 
     simplify_points(points, sources, question)
     points = preserve_conditions(points, sources)
+    points = preserve_limits(points, sources)
     points, reason = verify_points(points, sources, question)
     if not points:
         out.update(status="refused", answer=REFUSAL, reason=reason)
