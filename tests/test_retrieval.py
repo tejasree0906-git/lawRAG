@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import re
+import unicodedata
 from functools import partial
 from pathlib import Path
 
@@ -79,6 +81,41 @@ def retrieve(question):
     return search.search(question, model_key="minilm", method="section", top_k=5)
 
 
+def test_body_text_matches_each_physical_page(real_index):
+    def normal(text):
+        return re.sub("[^a-z0-9]", "", unicodedata.normalize("NFKC", text).lower())
+
+    pages = {(p["act"], p["page"]): normal(p["text"]) for p in extract.extract_pages()}
+    indexed, sections = grounding.library()
+    assert len(sections) == 247 and len(indexed) == 435
+    for section, group, _, _ in sections:
+        text = section["text"]
+        assert not re.search(r"w\.e\.f\.|omitted by|struck down", text, re.I)
+        for piece in section["page_map"]:
+            part = normal(text[piece["start"]:piece["end"]])
+            assert part and part in pages[section["act"], piece["page"]]
+        if section["has_footer"]:
+            # Even when a raw vector matches a footnote, the reader must use
+            # the checked body and keep the original evidence coordinates.
+            ranked = [dict(group[0], score=.9)]
+            rows = grounding.context(f"Section {section['section']} of the {section['act']}", ranked)
+            assert rows
+            for row in rows:
+                a, b = map(int, row["chunk_id"].split(":")[-1].split("-"))
+                assert normal(row["text"]) == normal(text[a:b])
+                assert row["pages"] == build_chunks.get_pages(section["page_map"], a, b)
+
+
+def test_editorial_tail_requires_an_exact_page_ending():
+    page = {"act": "Example", "page": 1, "text":
+            "Keep this sentence.\n\n1. Subs. by Act 1 of 2020, for old wording\n(2020).\nIndiaCode"}
+    tails = grounding.editorial_tails([page])
+    assert tails == {("Example", 1): "(2020)."}
+    for text in ["Keep (2020). This is body text.", "Keep (2019)."]:
+        section = dict(act="Example", text=text, page_map=[dict(page=1, start=0, end=len(text))])
+        assert grounding.reader_text(section, tails) == text
+
+
 def test_real_search(real_index):
     response = retrieve("Is an agreement made through email legally valid?")
     passages = grounding.context("Is an agreement made through email legally valid?", response["results"])
@@ -115,6 +152,7 @@ def test_real_quality(real_index):
             assert 1 <= len(context) <= 5
             matches.append(bool(metrics.first_hit(c,context,5)))
     print(f"Expanded context hits: {sum(matches)}/{len(matches)}")
+    assert all(matches), "Expected provision lost during context selection on tuning cases"
     hit, decisions = scores["hit_at_5"], scores["decision_accuracy"]
     print(f"\nHit@5 {hit:.2%} | MRR@5 {scores['mrr_at_5']:.4f} | Decisions {decisions:.2%}")
     print("False accepts:", scores["false_accepts"], "| False refusals:", scores["false_refusals"])

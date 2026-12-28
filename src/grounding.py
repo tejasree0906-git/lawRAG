@@ -25,6 +25,37 @@ def words(text):
     return {stem(w) for w in re.findall("[a-z]{3,}", text.lower()) if w not in IGNORE}
 
 
+def editorial_tails(pages):
+    """Find parts of numbered amendment footers left by line-based cleaning."""
+    from chunk import clean_text, join_split_headings
+    tails = {}
+    for page in pages:
+        text = page["text"].rstrip()
+        # Only recognise a separate block of editorial notes at the watermark.
+        if not text.endswith("\nIndiaCode"):
+            continue
+        start = re.search(
+            r"\n[ \t]*\n[ \t]*1\.[ \t]+(?:(?:Subs?\.|Ins\.) +by\b|"
+            r"(?:The word|Clauses?) [^\n]{1,70}omitted by\b)", text)
+        if start:
+            tail = join_split_headings(clean_text(text[start.start():]))
+            remaining = " ".join(line.strip() for line in tail.splitlines() if line.strip())
+            if remaining:
+                tails[page["act"], page["page"]] = remaining
+    return tails
+
+
+def reader_text(section, tails):
+    """Keep index offsets stable while hiding only exact page-end notes."""
+    text = section["text"]
+    for part in section["page_map"]:
+        tail = tails.get((section["act"], part["page"]))
+        a, b = part["start"], part["end"]
+        if tail and text[a:b].endswith(" " + tail):
+            text = text[:b - len(tail)] + " " * len(tail) + text[b:]
+    return text
+
+
 @lru_cache(maxsize=1)
 def library():
     groups = defaultdict(list)
@@ -40,11 +71,20 @@ def library():
         for row in group:
             if s["text"][row["start_char"]:row["end_char"]] != row["text"]:
                 raise ValueError("Index and section text disagree")
-        sections.append((s,group,words(s["title"]),words(s["text"])))
+        sections.append(s)
     from build_chunks import build_page_map, locate_sections
     pages = [json.loads(x) for x in (DATA / "pages.jsonl").read_text(encoding="utf8").splitlines()]
-    locate_sections([item[0] for item in sections], build_page_map(pages))
-    return by_id,sections
+    locate_sections(sections, build_page_map(pages))
+    tails = editorial_tails(pages)
+    prepared = []
+    for s in sections:
+        # The original chunks remain unchanged for index integrity checks.
+        body = reader_text(s, tails)
+        s["has_footer"] = body != s["text"]
+        s["text"] = body
+        group = groups[s["act"], s["section"]]
+        prepared.append((s, group, words(s["title"]), words(s["text"])))
+    return by_id, prepared
 
 
 
@@ -210,11 +250,18 @@ def context(question, matches):
                     continue
                 spans_here = [max(choices, key=relevance)]
         for a,b in spans_here:
+            text = s["text"][a:b]
+            if s["has_footer"]:
+                a += len(text) - len(text.lstrip())
+                b -= len(text) - len(text.rstrip())
+                if a >= b:
+                    continue
+                text = " ".join(text.split())
             pages=[pg["page"] for pg in s["page_map"] if pg["start"]<b and a<pg["end"]]
             ids=[p["chunk_id"] for p in group if p["start_char"]<b and a<p["end_char"]]
             selected.append(dict(chunk_id=f"{ids[0]}:{a}-{b}",index_ids=ids,
                 sections=[s["section"]],act=s["act"],titles=[s["title"]],pages=pages,
-                start_page=pages[0],end_page=pages[-1],text=s["text"][a:b],
+                start_page=pages[0],end_page=pages[-1],text=text,
                 rank=len(selected)+1,score=scores.get((s["act"],s["section"]))))
     return selected
 

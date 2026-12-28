@@ -67,6 +67,13 @@ def verify_points(points, sources, question=""):
     groups = defaultdict(list)
     for point in points:
         groups[point["claim"]].append(point)
+    # Two individually valid points can merge into one claim in the reader.
+    # Never let that pool evidence (especially amounts) from different rules.
+    for refs in groups.values():
+        if any(p["tag"] not in sources for p in refs):
+            return [], "unknown_source"
+        if len({_key(p) for p in refs}) != 1:
+            return [], "mixed_provisions"
     checked = []
     terms = {tag: _terms(row["text"]) for tag, row in sources.items()}
     # A more specific competing provision may cover the exact subject
@@ -81,8 +88,6 @@ def verify_points(points, sources, question=""):
         return [], "topic_mismatch"
     for claim, refs in groups.items():
         used = {p["tag"] for p in refs}
-        if not used <= sources.keys():
-            return [], "unknown_source"
         for p in refs:
             row = sources[p["tag"]]
             if (p["chunk_id"] != row["chunk_id"] or _key(p) != _key(row)
@@ -124,6 +129,7 @@ def verify_points(points, sources, question=""):
 # Direct attention to small clauses that can change the main rule. These are
 # reading prompts only. The retrieved text remains the sole source of facts.
 _CHECKS = (
+    (r"notwithstanding anything inconsistent", "Limit priority to conflicting provisions. Preserve any carve-outs."),
     (r"subject to|without prejudice|notwithstanding", "How other rules still apply"),
     (r"provided(?: also| further)? that|except|unless|other than|does not apply",
      "Who or what is excluded and every exception"),

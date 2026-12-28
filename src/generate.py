@@ -4,6 +4,7 @@ import json
 import math
 import os
 import re
+from itertools import combinations
 from pathlib import Path
 from typing import Literal
 
@@ -59,9 +60,12 @@ each separate exception. Do not assume that facts in the question are proven.
 Use everyday verbs. Explain technical words when you first use them. Keep each sentence under 22 words if possible.
 Read every continuation before finishing a list. Use one point per idea.
 For EACH point, identify the exact passage containing its words or fact.
-Copy the source ID including brackets. Use different IDs when a list continues.
-If a point needs two passages, separate IDs with a space. Omit irrelevant rules.
+Copy the passage key, including brackets, into source. Never use a section
+number as a key. Combine IDs only for continuations of the same section,
+in passage order separated by spaces. Separate different rules into points.
 Do not put IDs, legal citations, headings or page numbers inside a claim.
+If the question names sections, refer to them as "these provisions" in
+the answer. Never use an unqualified override when the rule requires a conflict.
 Return JSON with status and points. Each point contains only claim and source.
 """
 
@@ -120,7 +124,16 @@ def electronic_form_only(sources):
                 "that such electronic form or means was used for that purpose" in " ".join(row["text"].split()))
 
 
-def ask_groq(client, question, sources, *, strict=True):
+def source_choices(sources):
+    """At most five passages. Only combine spans of one provision."""
+    groups = {}
+    for tag, row in sources.items():
+        groups.setdefault((row["act"], tuple(row["sections"])), []).append(tag)
+    return [" ".join(ids) for tags in groups.values()
+            for size in range(1, len(tags) + 1) for ids in combinations(tags, size)]
+
+
+def ask_groq(client, question, sources, *, strict=True, correction=None):
     passages = {
         tag: {"act": row["act"], "sections": row["sections"], "text": row["text"]}
         for tag, row in sources.items()
@@ -133,6 +146,14 @@ def ask_groq(client, question, sources, *, strict=True):
             item["checks"] = checks
     guidance = reading_checks(" ".join(p["text"] for p in passages.values()))
     schema = Reply.model_json_schema()
+    fields = schema["$defs"]["Point"]["properties"]
+    fields["source"]["enum"] = source_choices(sources)
+    if correction:
+        guidance += (
+            "\nStart again from the evidence. The previous reply failed a format check. "
+            "Use a single passage key per point. Put no references or numbers of "
+            "sections in the sentence. If unsupported, return NOT_FOUND."
+        )
     # Restrict the wording only for the verified, single-source electronic-form rule.
     # The model can still return NOT_FOUND. Every returned claim is checked below.
     if electronic_form_only(sources):
@@ -143,9 +164,7 @@ ANSWER with one point using the allowed paraphrase and [S1]. For any other
 subject, personal outcome, missing condition or unsupported request, return
 NOT_FOUND with no points. Never guarantee validity.
 """
-        fields = schema["$defs"]["Point"]["properties"]
         fields["claim"]["enum"] = [ELECTRONIC_LIMIT]
-        fields["source"]["enum"] = ["[S1]"]
     return client.chat.completions.create(
         model=MODEL,
         temperature=0,
@@ -194,7 +213,40 @@ def keeps_limit(text, quote, claim):
     return any(re.fullmatch(p, claim, re.I) for p in (pattern, alternative))
 
 
-def check_reply(raw, sources):
+SECTION_LIST = re.compile(
+    r"\bsections \d+[a-z]?(?:, \d+[a-z]?)*,? and \d+[a-z]?\b"
+    r"(?!\s*(?:\(|(?:,|and|or|to|[-–])\s*\d))", re.I)
+
+
+def claim_subject(claim, question, text):
+    """Resolve a repeated subject, never trust the model to supply a citation."""
+    claim = " ".join(claim.split())
+    match = SECTION_LIST.search(claim)
+    if not match:
+        return claim
+    # Require a single complete list from the question in the operative text.
+    # Brackets, page numbers and any other references still fail check_reply.
+    asked = SECTION_LIST.findall(" ".join(question.split()).lower())
+    if asked != [match[0].lower()]:
+        return claim
+    prefix, suffix = claim[:match.start()], claim[match.end():]
+    literal = re.escape(match[0])
+    if (re.fullmatch(r"(?:no[,.] )?", prefix, re.I)
+            and re.match(r" do not (?:give|grant|confer)\b", suffix, re.I)
+            and re.search(r"\bnothing contained in " + literal + r" shall confer a right\b", text, re.I)):
+        return "These provisions" + suffix
+    # e.g. "a direction under sections X and Y" is the scope of a rule.
+    prep = re.search(r"\b(under|for(?: the purposes of)?) $", prefix, re.I)
+    if prep:
+        relation = "under" if prep[1].lower() == "under" else "for(?: the purposes of)?"
+        for ref in SECTION_LIST.finditer(text):
+            if (ref[0].lower() == asked[0]
+                    and re.search(r"\b" + relation + " $", text[:ref.start()], re.I)):
+                return prefix + "these provisions" + suffix
+    return claim
+
+
+def check_reply(raw, sources, question=""):
     if not raw or raw.strip() == "NOT_FOUND":
         return [], "no_support"
     try:
@@ -221,20 +273,22 @@ def check_reply(raw, sources):
         tags = list(dict.fromkeys(re.findall(r"\[S\d+\]", raw_tags)))
         if len(tags)>len(sources) or any(tag not in sources for tag in tags):
             return [], "unknown_source"
+        if len({(sources[t]["act"], tuple(sources[t]["sections"])) for t in tags}) > 1:
+            return [], "mixed_provisions"
         # Reconstruct evidence from trusted rows. A valid ID by itself is insufficient.
         combined = " ".join(sources[tag]["text"] for tag in tags)
         if not words(item.claim).intersection(words(combined)):
             return [], "unrelated_claim"
         expanded.extend((item, tag) for tag in tags)
     for point, tag in expanded:
-        claim = point.claim.strip()
+        row = sources[tag]
+        text = " ".join(row["text"].split())
+        claim = claim_subject(point.claim.strip(), question, text)
         if not claim or claim == "NOT_FOUND" or re.search(
             r"[\[\]§]|\b(?:sections?|secs?\.?|pages?|pp?\.?)\s*#?\s*\d", claim, re.I
         ):
             return [], "invalid_claim"
 
-        row = sources[tag]
-        text = " ".join(row["text"].split())
         quote = text
         if not quote:
             return [], "empty_source"
@@ -303,6 +357,18 @@ def simplify_points(points, sources, question):
         "It must write down why it accepted the delay.")))
 
 
+def read_response(response, out, sources, question):
+    """Apply identical model, finish and content checks to every attempt."""
+    out["model"] = response.model
+    if response.usage:
+        out["tokens"] = (out["tokens"] or 0) + response.usage.total_tokens
+    if response.model != MODEL:
+        return [], "unexpected_model"
+    if not response.choices or response.choices[0].finish_reason != "stop":
+        return [], "incomplete_response"
+    return check_reply(response.choices[0].message.content, sources, question)
+
+
 # 4. Connect retrieval, the score cutoff, Groq and the citation checks.
 def answer_question(question, model_key="minilm", *, retrieve=search, client=None, schema_retry=True):
     question = clean_question(question)
@@ -347,7 +413,17 @@ def answer_question(question, model_key="minilm", *, retrieve=search, client=Non
                     or electronic_form_only(sources)):
                 raise
             out["attempts"] += 1
+            out["retry_reason"] = "json_validate_failed"
             response = ask_groq(client, question, sources, strict=False)
+        points, reason = read_response(response, out, sources, question)
+        # Share one repair budget with schema recovery. Never guess an ID,
+        # reuse a rejected claim, or retry a refusal for lack of evidence.
+        if (schema_retry and out["attempts"] == 1 and not electronic_form_only(sources)
+                and reason in {"unknown_source", "invalid_claim", "mixed_provisions"}):
+            out["retry_reason"] = reason
+            out["attempts"] += 1
+            response = ask_groq(client, question, sources, correction=reason)
+            points, reason = read_response(response, out, sources, question)
     except GroqError as error:
         out["reason"] = type(error).__name__
         if out["attempts"] > 1:
@@ -358,16 +434,9 @@ def answer_question(question, model_key="minilm", *, retrieve=search, client=Non
                 out["stop_retry"] = True
         return out
 
-    out["model"] = response.model
-    out["tokens"] = response.usage.total_tokens if response.usage else None
-    if response.model != MODEL:
-        out["reason"] = "unexpected_model"
+    if reason in {"unexpected_model", "incomplete_response"}:
+        out["reason"] = reason
         return out
-    if not response.choices or response.choices[0].finish_reason != "stop":
-        out["reason"] = "incomplete_response"
-        return out
-
-    points, reason = check_reply(response.choices[0].message.content, sources)
     if not points:
         out.update(status="refused", answer=REFUSAL, reason=reason)
         return out
