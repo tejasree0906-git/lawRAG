@@ -1,66 +1,133 @@
-# LawRAG
+<div align="center">
+
+<img src="docs/images/banner.svg" alt="LawRAG: ask the law, see the proof" width="100%">
+
+<br>
 
 [![LawRAG quality](https://github.com/tejasree0906-git/lawRAG/actions/workflows/quality.yml/badge.svg?branch=main)](https://github.com/tejasree0906-git/lawRAG/actions/workflows/quality.yml)
+![Python](https://img.shields.io/badge/Python-3.12-7A1F3D?style=flat-square&logo=python&logoColor=white)
+![Streamlit](https://img.shields.io/badge/Streamlit-reader-7A1F3D?style=flat-square&logo=streamlit&logoColor=white)
+![ChromaDB](https://img.shields.io/badge/ChromaDB-vector%20search-7A1F3D?style=flat-square)
+![Docker](https://img.shields.io/badge/Docker-ready-7A1F3D?style=flat-square&logo=docker&logoColor=white)
 
-Ask a question about three Indian Acts, then open the citation to see the exact words behind the answer.
+**[🔎 Try the search demo](https://tejasree0906-lawrag.static.hf.space/)** &nbsp;•&nbsp; **[⚙️ How it works](#️-how-it-works)** &nbsp;•&nbsp; **[📊 Results](#-results)** &nbsp;•&nbsp; **[🚀 Run it](#-run-it-locally)**
 
-**[Try the public search demo](https://tejasree0906-lawrag.static.hf.space/)** · [Run the full reader locally](#run-locally) · [See the evaluation](docs/evaluation.md)
+</div>
 
-The **public demo** searches headings and keywords in your browser. The **local Streamlit app** uses semantic search and calls Groq to generate cited answers. You can also run it without a key to inspect the retrieved passages.
+<br>
 
-<p align="center">
-  <img src="docs/images/cited-answer.png" width="560" alt="Local reader showing a claim about electronic acceptance and the highlighted text of IT Act section 9 on PDF pages 12 and 13">
-</p>
+## 💡 The idea
 
-*Local reader during testing. I reopened a saved model response to check that clicking its citation revealed the matching passage.*
+> **Don’t just trust the answer. Check it.**
 
-## Why I built this
+- ❓ Ask a question about an Indian law
+- ✍️ Get an answer with numbered citations
+- 🖍️ Click a number to see the **exact words** highlighted
 
-I wanted to see whether I could make an answer as easy to check as it was to read. One test question made the problem clear. **Can an agreement be rejected just because it was made by email?**
+<div align="center">
+<img src="docs/images/cited-answer.png" width="620" alt="LawRAG answer about IT Act section 9 with the source text highlighted">
+<br>
+<sub>A saved model answer, reopened in the local reader</sub>
+</div>
 
-An early answer made it sound as though using email automatically made the agreement valid. The word “solely” in section 10A mattered. I added a check for that overstatement and kept the original wording one click away.
+<br>
 
-## What you can try
+## 📚 Ask it things like
 
-| Source | Example question |
+| 📘 Act | 💬 Question |
 | --- | --- |
-| Information Technology Act, 2000 | Can an agreement be rejected just because it was made by email? |
-| Right to Information Act, 2005 | Do I have to give a reason for asking for information? |
-| Consumer Protection Act, 2019 | What can a District Commission order if a complaint is proved? |
+| **Information Technology**, 2000 | Can an agreement be rejected just because it was made by email? |
+| **Right to Information**, 2005 | Do I have to give a reason for asking for information? |
+| **Consumer Protection**, 2019 | What can a District Commission order if a complaint is proved? |
 
-In the local reader, select a numbered citation to compare the claim with a highlighted passage. Open the PDF to check the surrounding section. When evidence is weak, the reader can [decline the question](docs/images/refusal.png). When the model service is unavailable, you can still read the retrieved passages.
+## 🧭 Two ways to try it
 
-## How it works
+| | 🌐 Public demo | 💻 Local reader |
+| --- | --- | --- |
+| **Search** | Headings and keywords | Meaning (semantic) |
+| **AI answers** | No | Yes, with a Groq key |
+| **Setup** | None | Docker |
 
-1. **Prepare the sources.** PyMuPDF reads 111 pages from [three India Code PDFs](data/MANIFEST.md). Each passage keeps its Act, section and page information.
-2. **Retrieve evidence.** Sentence Transformers encodes the question with MiniLM. ChromaDB ranks five passages by similarity. A top score below 0.35 stops the request before generation.
-3. **Select context.** The reader checks headings and nearby text to decide which passages to send with the question.
-4. **Generate and check.** Groq runs `openai/gpt-oss-20b`. The reader checks source IDs, quotations, quantities and selected conditions before displaying claims in Streamlit.
+<br>
 
-[Architecture diagram and code walkthrough](docs/architecture.md) · [Reader screenshot](docs/images/application.png) · [Public search screenshot](docs/images/public-demo.png)
+## ⚙️ How it works
 
-## Why I chose MiniLM
+```mermaid
+flowchart LR
+    A[❓ Question] --> B[🔍 Search]
+    B --> C{Good match?}
+    C -- No --> D[🛑 Decline]
+    C -- Yes --> E[🧩 Pick context]
+    E --> F[🤖 Write answer]
+    F --> G[✅ Check claims]
+    G --> H[🖍️ Cited answer]
+    style A fill:#3d1024,color:#fff
+    style D fill:#8a8a8a,color:#fff
+    style H fill:#7a1f3d,color:#fff
+```
 
-I compared 12 retrieval configurations in MLflow. With section-based passages and five results, both models found the target section equally often. MiniLM ranked it earlier on average and took less time to search on my setup.
+| Step | What happens | Tool |
+| --- | --- | --- |
+| **Prepare** | 111 pages split into passages, tagged by Act, section and page | PyMuPDF |
+| **Search** | Finds the 5 closest passages | MiniLM + ChromaDB |
+| **Stop** | Top score below 0.35? No answer is generated | Threshold |
+| **Pick** | Uses headings and nearby text to choose context | Reader logic |
+| **Answer** | Writes claims from that context | Groq `openai/gpt-oss-20b` |
+| **Check** | Source IDs, quotes, quantities and selected conditions | Reader checks |
 
-| Model | Section in top five | Mean reciprocal rank | Median search time | Correct threshold decisions |
-| --- | ---: | ---: | ---: | ---: |
-| MiniLM | 23/24 | 0.8472 | 115.57 ms | 27/30 |
+📎 [Architecture and code walkthrough](docs/architecture.md)
+
+<br>
+
+## 🛡️ It knows when to stop
+
+<table>
+<tr>
+<td width="55%" align="center"><img src="docs/images/refusal.png" alt="LawRAG declining an unrelated question"></td>
+<td>
+
+- 🛑 Weak evidence? It **declines**
+- 🔌 Model service down? You can **still read the passages**
+- ⚖️ One word can change the law. Section 10A says **“solely”**, so a check catches that overstatement
+
+</td>
+</tr>
+</table>
+
+<br>
+
+## 📊 Results
+
+I compared **12 search setups** in MLflow. Here are the two models head to head:
+
+| Model | Right section in top 5 | Ranking score (MRR) | Search time | Right answer/stop calls |
+| --- | :---: | :---: | :---: | :---: |
+| 🏆 **MiniLM** | 23/24 | **0.8472** | **115.57 ms** | **27/30** |
 | BGE-small | 23/24 | 0.8000 | 171.81 ms | 26/30 |
 
-These are **tuning results**. The 24 answerable cases measure retrieval. Six more cases test whether search should stop. Search time excludes answer generation.
+<sub>Tuning results, measured on my setup. Search time does not include writing the answer. <a href="docs/experiments.md">All 12 runs</a></sub>
 
-[All 12 runs and MLflow screenshot](docs/experiments.md) · [Download the results table](docs/retrieval-results.csv)
+### 🔬 Where it struggled
 
-### Where the reader struggled
+A one-time test on an **earlier build**, with 8 answerable questions:
 
-On an earlier frozen build, search found the expected section in **7 of 8** answerable cases. Only **4 of 8** model inputs contained that section, and only **3 of 8** final responses cited it. One answer used a penalty from a neighbouring provision.
+| Stage | Score | |
+| --- | :---: | --- |
+| Search found the section | **7/8** | 🟩🟩🟩🟩🟩🟩🟩⬜ |
+| Model received it | **4/8** | 🟩🟩🟩🟩⬜⬜⬜⬜ |
+| Answer cited it | **3/8** | 🟩🟩🟩⬜⬜⬜⬜⬜ |
 
-That gap is why I check what reaches the model as well as what search returns. A genuine quotation can still support an incomplete explanation. [Evaluation details and later checks](docs/evaluation.md)
+- 🧠 **Lesson:** good search is not enough. Check what reaches the model
+- ⚠️ A real quote can still support an incomplete answer
+- 📎 [Full evaluation and later checks](docs/evaluation.md)
 
-## Run locally
+<br>
 
-Use Git, PowerShell and Docker with Linux containers on x86-64. The first build downloads the dependencies, source PDFs and embedding model.
+## 🚀 Run it locally
+
+**You need:** Git, PowerShell, Docker (Linux containers, x86-64)
+
+**1. Build and verify**
 
 ```powershell
 git clone https://github.com/tejasree0906-git/lawRAG.git
@@ -72,31 +139,39 @@ docker run --rm --network none "lawrag:$revision" python docker/release.py check
 if ($LASTEXITCODE) { throw "Verification failed" }
 ```
 
-**Choose one launch command.** For passage retrieval without a key, run the following command. A supported search will show a service message alongside the passages.
+**2. Launch (pick one)**
+
+Passages only, no key needed:
 
 ```powershell
 docker run --rm --name lawrag-reader -p 127.0.0.1:8501:8501 "lawrag:$revision"
 ```
 
-For generated answers, set `GROQ_API_KEY` privately in your host environment. Stop any previous reader with Ctrl+C, then run the command below.
+AI answers (first set `GROQ_API_KEY` privately, and stop any running reader):
 
 ```powershell
 docker run --rm --name lawrag-reader -p 127.0.0.1:8501:8501 -e GROQ_API_KEY "lawrag:$revision"
 ```
 
-Open [localhost:8501](http://127.0.0.1:8501), check the build under **How it works** and try the email question. Look for IT Act section 10A on PDF page 13. Live generation sends your question and selected passages to Groq. Avoid personal information.
+**3. Open** [localhost:8501](http://127.0.0.1:8501) and try the email question. Look for IT Act section 10A, PDF page 13.
 
-## Testing and deployment
+> 🔒 AI answers send your question and passages to Groq. Don’t enter personal information.
 
-[GitHub Actions](.github/workflows/quality.yml) verifies the PDFs, builds a temporary search index and runs pytest with controlled model replies. After the tests pass, it builds the CPU image and checks startup without network access. Publishing the [static search demo](docs/deployment.md) is a separate manual step.
+<br>
 
-- [Verified main run at f7d4f4e](https://github.com/tejasree0906-git/lawRAG/actions/runs/52254049144) passed the test and Docker checks.
-- The [local pre-merge audit](docs/evaluation.md#automated-checks) passed 83 tests. The tests exercise specific behaviours and cannot establish legal accuracy.
+## 🧪 Tested
+
+- ✅ **83 tests passed** in the local pre-merge audit
+- 🔁 GitHub Actions checks the PDFs, builds a test index and runs pytest
+- 🐳 Then it builds the CPU image and checks it starts offline
+- 📎 [Verified run](https://github.com/tejasree0906-git/lawRAG/actions/runs/52254049144) · [Test details](docs/evaluation.md#automated-checks) · [Deployment](docs/deployment.md)
+
+<sub>Tests check specific behaviour. They cannot prove legal accuracy.</sub>
 
 <details>
-<summary>Run the tests without a Groq key</summary>
+<summary><b>Run tests without a Groq key</b></summary>
 
-From the repository root in a clean Python 3.12 environment, use the CPU setup from the workflow.
+Use a clean Python 3.12 environment, from the project root.
 
 ```powershell
 python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.16.0
@@ -111,21 +186,46 @@ python -m pytest -q -s --tb=short --junitxml=quality.xml
 
 </details>
 
-## Tech stack and repository guide
+<details>
+<summary><b>Project layout</b></summary>
 
-| Directory | What's inside |
-| --- | --- |
-| [app](app/) | Streamlit reader and citation navigation |
-| [data](data/) | PDF manifest and evaluation questions, kept outside the search index |
-| [src](src/) | PyMuPDF, Sentence Transformers, ChromaDB and Groq |
-| [eval](eval/) | Metrics and MLflow experiment runner |
-| [tests](tests/) | pytest checks for PDFs, retrieval, answer integrity and the reader |
-| [docker](docker/) and [.github/workflows](.github/workflows/) | Docker image verification and GitHub Actions |
-| [scripts](scripts/) | Standalone provider check requiring live API access |
-| [docs](docs/) | Architecture, experiment results, evaluation and deployment evidence |
+```
+lawRAG/
+├── app/       Streamlit reader and citation navigation
+├── src/       chunking, indexing, retrieval and answers
+├── data/      PDF list and evaluation questions
+├── eval/      metrics and MLflow experiments
+├── tests/     pytest checks
+├── docker/    image verification
+├── scripts/   live provider check
+└── docs/      architecture, results and screenshots
+```
 
-## Scope and next steps
+</details>
 
-LawRAG handles one English question at a time and covers only the listed editions. Other laws, amendments and individual circumstances may change the answer. Use it for general information, not legal advice.
+<br>
 
-My next priority is a fresh, independently reviewed evaluation that scores missing conditions separately from citation matches. I also want to track service failures separately from unsupported questions so an outage cannot look like improved refusal behaviour.
+## ⚠️ Honest limits
+
+- 🇬🇧 One English question at a time
+- 📚 Only the [listed editions](data/MANIFEST.md) of three Acts
+- 🧑‍⚖️ General information, **not legal advice**
+
+## 🗺️ Roadmap
+
+| | Step |
+| :---: | --- |
+| ✅ | Cited answers with highlighted source text |
+| ✅ | Public search demo |
+| ✅ | 12-run retrieval comparison |
+| 🔜 | Fresh, independently reviewed evaluation |
+| 🔜 | Score missing conditions separately from citation matches |
+| 🔜 | Track service failures separately from refusals |
+
+<br>
+
+<div align="center">
+
+**Tejasree E** &nbsp;•&nbsp; B.E. AI & ML, New Horizon College of Engineering, Bangalore
+
+</div>
