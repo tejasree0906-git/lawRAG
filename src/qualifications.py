@@ -6,9 +6,36 @@ answers. Only run after a supported model answer. Keep the source text intact.
 import re
 
 
+def conflict_rule(points):
+    """Restate only a complete, single-source priority rule with a named law."""
+    if len({p["tag"] for p in points}) != 1:
+        return None
+    first = points[0]
+    # Do not generalise to other override clauses with provisos, or to a
+    # different section that merely mentions the same statutes.
+    rule = re.fullmatch(
+        r"\d+[A-Z]?\.\s+Act to have overriding effect\.\s*[—–-]\s*"
+        r"The provisions of this Act shall have effect notwithstanding anything "
+        r"inconsistent therewith contained in the ([A-Za-z -]+ Act, \d{4}) "
+        r"\(\d+ of \d{4}\), and any other law for the time being in force or in any "
+        r"instrument having effect by virtue of any law other than this Act\.",
+        first["quote"])
+    if not rule or not any(re.search(
+            r"\b(?:overrid\w*|prevail\w*|priority|precedence|conflict\w*|inconsistent)\b",
+            p["claim"], re.I) for p in points):
+        return None
+    claim = (f"The {first['act']} takes priority over the {rule[1]} only where their provisions conflict. "
+             "This priority also covers conflicting provisions in other laws in force and in instruments under other laws.")
+    return [dict(first, claim=claim, origin="source_note")]
+
+
 def preserve_conditions(points, sources):
     if not points or any(p["limited_ground"] for p in points):
         return points
+
+    qualified = conflict_rule(points)
+    if qualified:
+        return qualified
 
     result = []
     for p in points:
@@ -166,6 +193,9 @@ def preserve_conditions(points, sources):
 
         qualify("except those that may be necessary for contacting", r"reason|why", r"contact",
                 "You only need to give the personal details needed to contact you.")
+        qualify("all of the issues involved in the consumer dispute or with respect to only some of the issues",
+                r"writ|sign", r"some|part(?:ial|ly|\b)|not all|fewer than all",
+                "This also covers agreements that settle only some of the issues in the consumer dispute.")
         qualify("at regular intervals through various means", r"disclos|publish", r"regular",
                 "The authority should publish information at regular intervals. It should use several ways to reach people, including the internet.")
         qualify("does not receive a decision within the time specified", r"appeal", r"not received in time|no decision|misses the deadline",

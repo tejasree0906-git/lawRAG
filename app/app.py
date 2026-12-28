@@ -93,6 +93,7 @@ def log_request(result, duration, model, path):
         "k": 5, "retrieval": "R02+sections", "threshold": result.get("threshold"),
         "requested_model": model, "response_model": result.get("model"),
         "attempts": result["attempts"],
+        "retry_reason": result.get("retry_reason"),
         "tokens": result.get("tokens"),
     }
     try:
